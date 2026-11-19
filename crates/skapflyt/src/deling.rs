@@ -1,5 +1,6 @@
 // Delinger: hente en deling som fil-liste, låse opp med passord, og opprette en mappe-deling.
 use crate::{enkel_klient, nettfeil, urlenc, Feil, Klient};
+use serde_json::{json, Value};
 
 fn nett(e: reqwest::Error) -> Feil { Feil::Nett(nettfeil(e)) }
 
@@ -70,20 +71,12 @@ async fn hent_defaults(k: &Klient) -> serde_json::Value {
     d["defaults"].as_object().map(|o| serde_json::Value::Object(o.clone())).unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// Innholdet i POST /api/rawskap/del for en levende mappe-deling. Egen funksjon så testene ser hva som sendes.
-pub(crate) fn delings_body(defaults: serde_json::Value, mappe_id: &str, navn: &str, mottakere: &[String], melding: &str) -> serde_json::Value {
-    let mut body = if defaults.is_object() { defaults } else { serde_json::json!({}) };
-    body["navn"] = serde_json::json!(navn);
-    body["mappeRef"] = serde_json::json!(mappe_id);
-    body["bildeIds"] = serde_json::json!([]);
-    let adr: Vec<String> = mottakere.iter().map(|e| e.trim().to_lowercase()).filter(|e| e.contains('@')).collect();
-    if !adr.is_empty() { body["mottakere"] = serde_json::json!(adr); }
-    let melding = melding.trim();
-    if !melding.is_empty() {
-        if !body["innstillinger"].is_object() { body["innstillinger"] = serde_json::json!({}); }
-        body["innstillinger"]["melding"] = serde_json::json!(melding);
-    }
-    body
+/// Innholdet i POST /api/rawskap/del for en levende mappe-deling: den felles kroppen ([`delingskropp`]) med mappa
+/// som `mappeRef`, mottakerne og hilsenen. Egen funksjon så testene ser hva som sendes.
+pub(crate) fn delings_body(defaults: Value, mappe_id: &str, navn: &str, mottakere: &[String], melding: &str) -> Value {
+    let std = if defaults.is_object() { defaults } else { json!({}) };
+    let valg = Delingsvalg { mapper: vec![mappe_id.to_string()], mottakere: mottakere.to_vec(), melding: melding.to_string(), favoritter: None };
+    delingskropp(navn, &[], &valg, &std)
 }
 
 /// Send en deling på e-post til mottakerne som står på den (POST /api/rawskap/del/send).
@@ -98,4 +91,108 @@ pub async fn send_deling(k: &Klient, id: &str, naar_ferdig: bool) -> Result<serd
     let d: serde_json::Value = r.json().await.unwrap_or(serde_json::Value::Null);
     if !(200..300).contains(&st) { return Err(Feil::server(st, d["error"].as_str().unwrap_or("Kunne ikke sende delingen"))); }
     Ok(d)
+}
+
+// ── DELINGENS KROPP (19/11, flyttet hit fra Rawbyte — rawskap_kunde.rs — så Transfer og Rawbyte lager like delinger) ──
+
+/// Navnet en deling uten navn får (som skapets «Del»).
+pub const STANDARD_NAVN: &str = "Delt utvalg";
+
+/// JavaScripts sannhet (`!!x`): null, false, 0, "" er usant.
+fn sann(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Innstillingene en ny deling starter med fra kontoens standard (`GET /api/rawskap/deling-defaults`): feltene og
+/// standardverdiene i portalens `nyDelingInnstRaa` (lib/deling/ny-deling.ts) — det skapets «Del» sender med «Blank»-malen.
+pub fn ny_deling_innst(std: &Value) -> Value {
+    const KOPIERES: &[&str] = &[
+        "sprak", "tillatFavoritter", "mappeVisning", "sortering", "versjonVisning", "utgaveVisning", "versjonsvarsel", "versjonsvarselNiva", "featuredFelt", "forside", "vilkaarTekst",
+        "tillatTilpass", "presentasjon", "apneIViewer", "klikkApner", "panelStart", "headerBg", "headerMedia", "headerLenke", "headerStr", "bakgrunn", "headerVisLogo", "headerVisLaget",
+        "headerVisBeskr", "felter",
+    ];
+    let f = |k: &str| std.get(k);
+    let mut inn = serde_json::Map::new();
+    for k in KOPIERES {
+        if let Some(v) = f(k) {
+            inn.insert((*k).into(), v.clone());
+        }
+    }
+    // `std.x || standard`
+    for (k, standard) in [("layout", "grid"), ("tema", "lys"), ("aksent", ""), ("kortstr", "m"), ("miniatyrSkala", "fit"), ("bildeforhold", "kvadrat")] {
+        inn.insert(k.into(), if sann(f(k)) { f(k).cloned().unwrap_or_default() } else { json!(standard) });
+    }
+    for k in ["vannmerke", "samtale", "eventVegg", "tillatOpplasting", "tillatRedigering"] {
+        inn.insert(k.into(), json!(sann(f(k))));
+    }
+    // `std.tillatKommentar ?? true` og `std.eventModerert !== false`
+    inn.insert("tillatKommentar".into(), f("tillatKommentar").filter(|v| !v.is_null()).cloned().unwrap_or(json!(true)));
+    inn.insert("eventModerert".into(), json!(f("eventModerert") != Some(&Value::Bool(false))));
+    Value::Object(inn)
+}
+
+/// Det en deling kan ha i tillegg til de løse filene (Rawbytes Skapet-modul og Transfer).
+#[derive(Default, Debug, Clone)]
+pub struct Delingsvalg {
+    /// Mapper som deles LEVENDE (`mappeRef`): nye filer i mappa følger med hos mottakeren, som «Del» på en mappe i skapet.
+    pub mapper: Vec<String>,
+    /// E-postadressene som lagres på delingen. Ingenting sendes før brukeren trykker «Send» (`send_deling`).
+    pub mottakere: Vec<String>,
+    /// Hilsenen i e-posten (`innstillinger.melding`, som delingsdialogen i skapet skriver).
+    pub melding: String,
+    /// `None` = kontoens standard (skapets «Del»); `Some` = appen bestemmer (kundegalleriet i Bilder: på).
+    pub favoritter: Option<bool>,
+}
+
+/// Adressene som ser ut som e-post, vasket som skapet lagrer dem (trimmet, små bokstaver, uten dubletter).
+pub fn vask_mottakere(adr: &[String]) -> Vec<String> {
+    let mut ut: Vec<String> = Vec::new();
+    for a in adr.iter().flat_map(|a| a.split([',', ';', '\n', ' '])) {
+        let a = a.trim().trim_matches(|c| c == '<' || c == '>').to_lowercase();
+        let ok = a.split_once('@').is_some_and(|(f, d)| !f.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.'));
+        if ok && !ut.contains(&a) {
+            ut.push(a);
+        }
+    }
+    ut
+}
+
+/// Kroppen til `POST /api/rawskap/del`, i skapets form (`opprettDeling` i KundePortal): navnet, de løse filene,
+/// mappene (levende, `mappeRef`), offentlig lenke, nedlasting og forespørsel fra standarden, innstillingene med typen
+/// «lever» og favorittene, mottakerne og hilsenen. `std` = kontoens standard (`GET /api/rawskap/deling-defaults`).
+pub fn delingskropp(navn: &str, bilde_ids: &[String], valg: &Delingsvalg, std: &Value) -> Value {
+    let mut innstillinger = ny_deling_innst(std);
+    innstillinger["delingstype"] = json!("lever");
+    innstillinger["tillatFavoritter"] = match valg.favoritter {
+        Some(f) => json!(f),
+        None => json!(sann(std.get("tillatFavoritter"))),
+    };
+    let melding = valg.melding.trim();
+    if !melding.is_empty() {
+        innstillinger["melding"] = json!(melding);
+    }
+    let navn = navn.trim();
+    let mut kropp = json!({
+        "navn": if navn.is_empty() { STANDARD_NAVN } else { navn },
+        "bildeIds": bilde_ids,
+        "tilgang": "offentlig",
+        "tillatNedlasting": std.get("tillatNedlasting") != Some(&Value::Bool(false)),
+        "tillatForesporsel": sann(std.get("tillatForesporsel")),
+        "innstillinger": innstillinger,
+    });
+    let mapper: Vec<&str> = valg.mapper.iter().map(|m| m.trim()).filter(|m| !m.is_empty()).collect();
+    if !mapper.is_empty() {
+        kropp["mappeRef"] = json!(mapper.join(","));
+    }
+    let mottakere = vask_mottakere(&valg.mottakere);
+    if !mottakere.is_empty() {
+        kropp["mottakere"] = json!(mottakere);
+    }
+    kropp
 }
