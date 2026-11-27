@@ -609,6 +609,9 @@ async fn les_mappe(sti: String) -> Result<Vec<OppFil>, String> {
         while let Some(e) = rd.next_entry().await.map_err(|e| format!("{e}"))? {
             let p = e.path(); let navn = e.file_name().to_string_lossy().to_string();
             if navn.starts_with('.') || navn.ends_with(".part") || navn.ends_with(".log") { continue; }
+            // Lenker (symlink/junction) følges ikke (sikkerhetsrunde 5, 27/11): «x.jpg → ~/.ssh/id_rsa» i en synk-mappe
+            // eller på et kort ble lastet opp som en vanlig fil — med innholdet lenka peker på.
+            if e.file_type().await.map(|t| t.is_symlink()).unwrap_or(true) { continue; }
             let m = e.metadata().await.map_err(|e| format!("{e}"))?;
             if m.is_dir() { stakk.push(p); } else { ut.push(OppFil { relativ: p.strip_prefix(&rot).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or(navn), sti: p.to_string_lossy().to_string(), bytes: m.len() }); }
         }
@@ -1353,6 +1356,9 @@ async fn installer_lightroom_til(portal: &str, moduler: &Path) -> Result<serde_j
     let url = m["zip"].as_str().unwrap_or("").to_string();
     let fasit = m["sha256"].as_str().unwrap_or("").to_ascii_lowercase();
     if versjon.is_empty() || !url.starts_with("https://") { return Err("Fant ingen Lightroom-plugin å installere".into()); }
+    // Pakken kjører kode i Lightroom — den hentes bare fra vårt eget lager, uansett hva manifestet sier (sikkerhetsrunde 5,
+    // 27/11: sjekksummen kom fra samme manifest som adressen, så et falskt manifest kunne gi en hvilken som helst pakke).
+    if !url.starts_with("https://media.rawstudios.no/apper/") || url.contains("..") { return Err("Pakken ligger ikke hos Rawbyte — installerer ikke".into()); }
     if fasit.len() != 64 { return Err("Manifestet mangler sjekksum — installerer ikke".into()); }
     let bytes = k.get(&url).send().await.map_err(nettfeil)?.error_for_status().map_err(nettfeil)?.bytes().await.map_err(nettfeil)?;
     if bytes.len() > 20 << 20 { return Err("Pakken er uventet stor — installerer ikke".into()); }

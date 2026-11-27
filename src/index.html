@@ -541,6 +541,7 @@
     ['Pakken mangler Info.lua', 'The package is missing Info.lua'],
     ['Fant ikke brukermappa', 'Could not find the user folder'],
     ['Fant ingen Lightroom-plugin å installere', 'Found no Lightroom plugin to install'],
+    ['Pakken ligger ikke hos Rawbyte — installerer ikke', 'The package is not hosted by Rawbyte — not installing'],
     ['Manifestet mangler sjekksum — installerer ikke', 'The manifest has no checksum — not installing'],
     ['Pakken er uventet stor — installerer ikke', 'The package is unexpectedly large — not installing'],
     ['Pakken stemmer ikke med sjekksummen — installerer ikke', 'The package does not match its checksum — not installing'],
@@ -566,6 +567,7 @@
     ['Uventet svar fra serveren', 'Unexpected response from the server'],
     ['302 uten Location', '302 without Location'],
     ['Blokkert (samtykke trukket/utløpt)', 'Blocked (consent withdrawn/expired)'],
+    ['Ugyldig navn på mappa — lagret ikke', 'Invalid folder name — not saved'],
     ['Nøkkelen er ugyldig — lag en ny', 'The key is invalid — create a new one'],
     ['Verifisering feilet (xxHash) — lastet ned på nytt', 'Verification failed (xxHash) — downloaded again'],
     // skapflyt: opplasting.rs
@@ -665,6 +667,16 @@
   // SIKRING (sweep 25/8): ALT server-innhold (fil-/mappe-/jobbnavn) escapes før
   // innerHTML — filnavn kan settes av gjester via innsamlinger (stored XSS).
   const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // ÉTT LEDD I EN STI (sikkerhetsrunde 5, 27/11): delings- og mappenavn blir mapper på disk. «..» slapp gjennom den gamle
+  // vasken (bare skilletegn) og klatret ut av nedlastingsmappa. Punktum/mellomrom på slutten forsvinner på Windows, så
+  // «.. .» er også «..». Rust (skapflyt) avviser i tillegg en rot med «..», og serveren vasker navnene før de sendes.
+  const mappeLedd = (navn, reserve = 'mappe') => {
+    const v = String(navn ?? '').replace(/[\u0000-\u001f]+/g, '').replace(/[\\/:*?"<>|]+/g, '_').trim().replace(/[. ]+$/, '');
+    return !v || /^[.\s]+$/.test(v) ? reserve : v;
+  };
+  // Våre egne verter — en innlimt lenke kan bare bytte tjenesteadresse til en av disse (eller localhost under utvikling).
+  const EGNE_VERTER = ['rawbyte.no', 'www.rawbyte.no', 'rawskap.no', 'www.rawskap.no', 'portal.rawstudios.no'];
+  const egenVert = u => (u.protocol === 'https:' && EGNE_VERTER.includes(u.hostname)) || (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1'));
   // POLERING (31/8): norsk desimalkomma («616,26 GB»), og under 1000 B vises
   // som B — «0 kB» sa ingenting.
   const fmt = b => { const s = b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : b >= 1000 ? `${Math.round(b / 1e3)} kB` : `${Math.max(0, Math.round(b || 0))} B`; return erNo ? s.replace('.', ',') : s; };
@@ -1098,7 +1110,7 @@
       .map(f => ({ id: f.id, filnavn: f.filnavn, bytes: f.bytes, sti: (f.mappeId || '') === (rotId || '') ? '' : sti(f.mappeId), mappeId: f.mappeId, opprettet: f.opprettet, xxh64: f.xxh64 }));
   }
   // Hvor på disken en jobb for denne mappa ville landet — samme regning som startJobbNaa.
-  const lokalRot = id => `${maal}/${(mappeNavn(id) || '').replace(/[\\/:*?"<>|]+/g, '_')}`;
+  const lokalRot = id => `${maal}/${mappeLedd(mappeNavn(id))}`;
 
   // ── «N NYE» ─────────────────────────────────────────────────────────────────
   // Hullet Vegard fant: nedlasting HOPPET allerede over det som lå der, men ingenting fortalte
@@ -1720,7 +1732,7 @@
     if (type === 'ned') {
       // Samme regel som startJobbNaa bruker — brukeren skal se nøyaktig hvor
       // filene havner, ikke bare rotmappa.
-      const under = (erMappe && (mappeId || filer.some(f => f.url))) ? navn.replace(/[\\/:*?"<>|]+/g, '_') : '';
+      const under = (erMappe && (mappeId || filer.some(f => f.url))) ? mappeLedd(navn, 'Deling') : '';
       // ⚠ ÉN FIL KLIKKET INNE I APPEN får ikke modal (19/9) — da ville hvert
       // eneste «⤓ Hent» krevd et ekstra klikk, og brukeren har jo nettopp pekt
       // på fila selv. Modalen er for jobber som kommer UTENFRA (deep-link fra
@@ -1767,7 +1779,7 @@
   const hoppTilstand = f => ({ id: f.sti, hentet: f.bytes || 0, total: f.bytes || 0, status: f.hopp === 'navn' ? 'hoppetNavn' : 'hoppet', ...(f.hopp === 'kopi' ? { hvor: f.finnesI || '' } : {}), ...(f.hopp === 'sidefil' ? { sidefil: true } : {}) });
   const hoppTekst = (s, opp) => s.sidefil ? `– ${t.sidefil}` : s.hvor ? `✓ ${t.finnesI} «${s.hvor}»` : `✓ ${opp ? t.fantesFraFor : t.laDer}`;
   function startJobbNaa(navn, filer, mappeId, erMappe, type, ekstra = {}) {
-    const j = { id: 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), type, navn, mappeId, filer: (type === 'opp' || type === 'inn') ? filer : filer.map(f => ({ id: f.id, filnavn: f.filnavn, bytes: f.bytes, sti: f.sti || '', xxh64: f.xxh64 || '', url: f.url || '' })), maal: erMappe && (mappeId || filer.some(f => f.url)) ? `${maal}/${navn.replace(/[\\/:*?"<>|]+/g, '_')}` : maal, status: 'kø', ok: 0, feil: [], logg: !!P.logg, konflikt: P.konflikt, ...ekstra };
+    const j = { id: 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), type, navn, mappeId, filer: (type === 'opp' || type === 'inn') ? filer : filer.map(f => ({ id: f.id, filnavn: f.filnavn, bytes: f.bytes, sti: f.sti || '', xxh64: f.xxh64 || '', url: f.url || '' })), maal: erMappe && (mappeId || filer.some(f => f.url)) ? `${maal}/${mappeLedd(navn, 'Deling')}` : maal, status: 'kø', ok: 0, feil: [], logg: !!P.logg, konflikt: P.konflikt, ...ekstra };
     jobber.unshift(j); tegnJobber(); lagreKo(); kjørNeste();
   }
   // PREEMPT-OPPRYDDING (1/9, Vegard: «disse kom som avbrutt når jeg kjørte en
@@ -2306,7 +2318,9 @@
     if (!url) { if (feil) feil.textContent = t.apneDelingUgyldig || 'Ugyldig lenke'; return; }
     if (feil) feil.textContent = '';
     // Lenka kan peke på en annen portal (dev/preview): bruk vertsnavnet fra lenka.
-    try { const u = new URL(String(felt.value).trim()); if (/^https?:$/.test(u.protocol) && $('portal')) $('portal').value = u.origin; } catch { /* kode/rawskap:// → standard-portalen */ }
+    // ⚠ BARE EGNE VERTER (sikkerhetsrunde 5, 27/11): en lenke til en fremmed vert byttet tjenesteadressen, og app-nøkkelen
+    // (og «Logg inn i nettleseren», opplastinger, synk) gikk dit. En lenke til en annen vert åpnes mot standardportalen.
+    try { const u = new URL(String(felt.value).trim()); if (egenVert(u) && $('portal')) $('portal').value = u.origin; } catch { /* kode/rawskap:// → standard-portalen */ }
     await taImotLenke(url);
     if (felt) felt.value = '';
   }
@@ -2355,7 +2369,7 @@
       // «Dette er nytt»: publiserte versjoner fra historikken, nyeste først.
       const logg = (m.historikk || []).filter(h => h && h.versjon && !h.upublisert);
       $('om-logg').innerHTML = logg.length ? logg.map(h =>
-        `<div style="margin-bottom:12px"><b style="color:var(--fg)">v${String(h.versjon).replace(/[^0-9.]/g, '')}</b> <span style="color:var(--svakere)">${String(h.dato || '').slice(0, 10)}</span><ul style="margin:4px 0 0;padding-left:18px">${(h.endringer || []).map(e => `<li>${String(e).replace(/</g, '&lt;')}</li>`).join('')}</ul></div>`
+        `<div style="margin-bottom:12px"><b style="color:var(--fg)">v${String(h.versjon).replace(/[^0-9.]/g, '')}</b> <span style="color:var(--svakere)">${esc(String(h.dato || '').slice(0, 10))}</span><ul style="margin:4px 0 0;padding-left:18px">${(h.endringer || []).map(e => `<li>${esc(e)}</li>`).join('')}</ul></div>`
       ).join('') : '—';
     }
     async function hentManifest() {

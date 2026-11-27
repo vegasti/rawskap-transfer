@@ -19,6 +19,12 @@ pub async fn last_ned_en<K: Melder>(
     konflikt: &str,
 ) -> Result<(), Feil> {
     let (portal, bare) = (k.portal(), k.ned());
+    // ROTA ER OGSÅ DATA (sikkerhetsrunde 5, 27/11): frontenden bygger den som «<valgt mappe>/<delingens navn>», og en deling
+    // med tittelen «..» klatret én mappe opp — med undermapper «AppData/Roaming/…/Startup» ble det en fil i Oppstart-mappa.
+    // En mappe brukeren selv har valgt har aldri et «..»-ledd; har rota det, er navnet fiendtlig.
+    if rot.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+        return Err(Feil::Server { status: 0, tekst: "Ugyldig navn på mappa — lagret ikke".into() });
+    }
     // SIKRING (sweep 25/8): fil.sti kommer fra server-/delingsdata — vask hver
     // komponent (trygt_navn) og kast «..»/tomme, så en fiendtlig deling aldri
     // kan skrive utenfor nedlastingsmappa (`..\..\Startup`-klassikeren).
@@ -97,7 +103,10 @@ pub async fn last_ned_en<K: Melder>(
         s => return Err(Feil::server(s, format!("Portalen svarte {s}"))),
     };
     // 2) R2 med Range fra der vi slapp.
-    let mut req = if r2 == url { k.api().get(&r2) } else { bare.get(&r2) };
+    // ⚠ Nøkkelen følger BARE egne skap-filer (tom `fil.url` = portalens original-rute). En delingsfil har adressen fra
+    // delingslista — fra en innlimt lenke kunne den peke på en hvilken som helst vert, og et 2xx-svar sendte da
+    // app-nøkkelen dit (sikkerhetsrunde 5, 27/11). Delingsadressene bærer tokenet selv.
+    let mut req = if r2 == url && fil.url.is_empty() { k.api().get(&r2) } else { bare.get(&r2) };
     if allerede > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={}-", allerede));
     }
