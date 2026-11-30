@@ -404,6 +404,76 @@ pub async fn last_opp<K: Melder + Etterarbeid>(app: &K, k: &Klient, fil: &Fil, v
     Ok(ut)
 }
 
+// ── FORHÅNDSSENDING (30/11, Rawbyte på iPhone) ─────────────────────────────────────────────────────────────────────
+
+/// Delene en ekstern sender skal PUT-e: `(nr, adresse, start, lengde)` i fila.
+#[derive(Debug, Clone)]
+pub struct Forberedt {
+    pub deler: Vec<(u32, String, u64, u64)>,
+    pub del_bytes: u64,
+    pub bytes: u64,
+    /// Bytene lageret alt har (delene som ikke er med i `deler`, fordi de er oppe).
+    pub oppe: u64,
+    /// Opplastingen delene hører til (byttes den, er gamle deler verdiløse).
+    pub upload_id: String,
+}
+
+/// For en EKSTERN sender — iOS' bakgrunnsøkt, som sender mens appen sover: start eller gjenoppta multiparten med SAMME
+/// tilstand som `last_opp`, og gi tilbake de første `maks` delene som mangler, signert for `levetid` sekunder.
+///
+/// Bytene sendes utenfor skapflyt. Etterpå kalles `last_opp` som vanlig: den spør lageret (fasiten), sender bare det som
+/// fortsatt mangler, setter sammen og fullfører. `None` = ingenting å sende utenfra: fila går ikke i deler, er alt satt
+/// sammen, eller lageret svarte ikke — da gjør `last_opp` jobben alene.
+pub async fn forbered_deler<K: Melder>(app: &K, k: &Klient, fil: &Fil, valg: &Valg, avbryt: &Stopp, maks: usize, levetid: u64) -> Result<Option<Forberedt>, Feil> {
+    if fil.kilde.is_some() { return Ok(None); }
+    let meta = tokio::fs::metadata(&fil.sti).await.map_err(disk)?;
+    let (bytes, mtime) = (meta.len(), mtime_ms(&meta));
+    if bytes <= valg.del_grense { return Ok(None); }
+    let id = fil.sti.to_string_lossy().to_string();
+    let (mut r, tsti) = les_tilstand(&valg.tilstand_dir, &id, &fil.navn, bytes, mtime, &fil.mappe_id);
+    if r.satt_sammen { return Ok(None); }
+    let lop = Lop {
+        app, k, fil, valg, avbryt, id, bytes, mtime,
+        sist: fil.sist_endret_ms.unwrap_or(mtime),
+        struper: valg.struper.clone().unwrap_or_else(|| Struper::ny(Arc::new(AtomicU64::new(0)))),
+        tsti,
+    };
+    if !r.upload_id.is_empty() {
+        match multipart_status(k, &r, avbryt).await {
+            MpStatus::Deler { deler, del_bytes } => {
+                if r.del_bytes == 0 && del_bytes > 0 { r.del_bytes = del_bytes; }
+                let del = if r.del_bytes > 0 { r.del_bytes } else { DEL_BYTES_GAMMEL };
+                r.deler = gyldige_deler(&deler, del, bytes);
+                resume_skriv(&lop.tsti, &r);
+            }
+            MpStatus::Ferdig | MpStatus::Ukjent(_) => return Ok(None),
+            MpStatus::Borte => r = Resume::default(),
+        }
+    }
+    if r.upload_id.is_empty() {
+        r = multipart_start(&lop).await?;
+        resume_skriv(&lop.tsti, &r);
+    }
+    let del = if r.del_bytes > 0 { r.del_bytes } else { DEL_BYTES_GAMMEL };
+    let antall = bytes.div_ceil(del) as u32;
+    let ferdige: HashSet<u32> = r.deler.iter().map(|(n, _)| *n).collect();
+    let mangler: Vec<u32> = (1..=antall).filter(|n| !ferdige.contains(n)).take(maks).collect();
+    let mut ut = Vec::with_capacity(mangler.len());
+    // Portalen signerer høyst 200 om gangen; `levetid` (sekunder) godtas av portaler fra 30/11, eldre gir 1 t
+    for bolk in mangler.chunks(200) {
+        let body = serde_json::json!({ "action": "multipart-deler", "originalKey": r.original_key, "uploadId": r.upload_id, "deler": bolk, "levetid": levetid });
+        let (_, d) = portal_post(k, &body, Some(avbryt)).await?;
+        let urler: HashMap<u32, String> = d["deler"].as_array().map(|a| a.iter().filter_map(|x| Some((x["nr"].as_u64()? as u32, x["url"].as_str()?.to_string()))).collect()).unwrap_or_default();
+        // Portalen kjenner ikke opplastingen: la `last_opp` begynne på nytt selv
+        if urler.is_empty() { return Ok(None); }
+        for nr in bolk {
+            if let Some(u) = urler.get(nr) { let (s, l) = del_omrade(*nr, del, bytes); ut.push((*nr, u.clone(), s, l)); }
+        }
+    }
+    let oppe = ferdige.iter().map(|n| del_omrade(*n, del, bytes).1).sum::<u64>().min(bytes);
+    Ok(Some(Forberedt { deler: ut, del_bytes: del, bytes, oppe, upload_id: r.upload_id }))
+}
+
 /// F8: avspillingskopien til en fil som ALT er i skapet, med en fersk adresse — samme to kall som «Lenk lokal proxy …»
 /// i Transfer. Nøkkelen er serverens egen (`proxyNokkel` av raden), så bare id-en og størrelsen sendes. Gir størrelsen.
 async fn lenk_avspillingskopi<K: Melder + Etterarbeid>(lop: &Lop<'_, K>, id: &str) -> Result<u64, String> {
