@@ -1280,6 +1280,7 @@
     const v = await open({ directory: true, multiple: false, title: t.innReserveVelg }); if (v) { P.innReserveSti = v; innOppdater(); lagreP(); }
   };
   $('inn-opp-mappe').onclick = (e) => {
+    e.stopPropagation(); // dokument-lytteren lukker kmeny på hvert klikk — uten stopp åpnet og lukket menyen i samme klikk (3/12)
     // Samme flate mappeliste som synk-velgeren — innrykk etter dybde.
     const valg = [['', t.innRot]]; const barnAv = id => data.mapper.filter(m => (m.forelderId || '') === id).sort((a, b) => a.navn.localeCompare(b.navn, 'nb'));
     const gaa = (id, d) => { for (const m of barnAv(id)) { valg.push([m.id, '\u00a0'.repeat(d * 3) + '📁 ' + m.navn]); gaa(m.id, d + 1); } }; gaa('', 0);
