@@ -1017,7 +1017,7 @@ async fn sok(portal: String, nokkel: String, q: String) -> Result<serde_json::Va
     let r = k.api().get(format!("{}/api/rawskap/sok-semantisk?q={}", portal.trim_end_matches('/'), urlenc(&q))).send().await.map_err(nettfeil)?;
     let st = r.status().as_u16();
     let d: serde_json::Value = r.json().await.map_err(nettfeil)?;
-    if st == 503 { return Err("Søk i skapet er ikke satt opp på kontoen".into()); }
+    if st == 503 { return Err("Søk i filene er ikke satt opp på kontoen".into()); }
     if !(200..300).contains(&st) { return Err(d["error"].as_str().unwrap_or("søket feilet").to_string()); }
     Ok(d)
 }

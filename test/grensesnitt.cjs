@@ -590,6 +590,22 @@ window.__TAURI__ = (() => {
     sjekk('skrivebordsvarselet sier hvorfor', /2 feilet: Ikke nok plass på disken$/.test(hj.varsel || ''), true);
     sjekk('historikken husker grunnen', [hj.aarsak, /2 feilet: Ikke nok plass på disken/.test(hj.histRad || '')], ['Ikke nok plass på disken', true]);
 
+    // Lagringsbiten heter «Filer» på norsk (Rawbyte, 23/11) — i løpende tekst «i Rawbyte», «filene dine».
+    // Leser kilden uten kommentarer og interne nøkler (data-t="skapet", oppdaterSkap …).
+    console.log('\n7h. Ordvalg: Filer, ikke skapet (19/12)');
+    {
+      const fs = require('fs'), path = require('path');
+      const kilde = f => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')
+        .replace(/<!--[\s\S]*?-->/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '')
+        .replace(/data-t(-\w+)?="[^"]*"/g, '').replace(/\b\w+: '/g, "'");
+      const treff = [];
+      for (const f of ['src/index.html', 'src-tauri/src/lib.rs']) {
+        for (const m of kilde(f).matchAll(/(['"`>])([^'"`<>\n]*\b[Ss]kap(et|ets)\b[^'"`<>\n]*)/g)) treff.push(`${f}: ${m[2].trim().slice(0, 80)}`);
+      }
+      sjekk('ingen «skapet» i norsk tekst (heter Filer / Rawbyte)', treff.length, 0);
+      if (treff.length) console.log('   ', JSON.stringify(treff.slice(0, 8)));
+    }
+
     console.log('\n8. Konsoll');
     const konsoll = feil.filter(f => typeof f === 'string' && /Error|error/.test(f));
     sjekk('ingen unntak i konsollen', konsoll.length, 0);
