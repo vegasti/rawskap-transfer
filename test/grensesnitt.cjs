@@ -606,6 +606,41 @@ window.__TAURI__ = (() => {
       if (treff.length) console.log('   ', JSON.stringify(treff.slice(0, 8)));
     }
 
+    console.log('\n7i. Filene på vei i mappa (19/12, Vegard: «de vises ikke før jeg har trykt oppdater»)');
+    await send('Page.navigate', { url: 'file:///' + fil.replace(/\\/g, '/') });
+    await sov(3000);
+    const pv = await ev(`(async () => {
+      const v = ms => new Promise(r => setTimeout(r, ms));
+      const $ = id => document.getElementById(id);
+      const tre = () => [...document.querySelectorAll('#tre button')].find(b => b.title === 'Utvalg');
+      tre().click(); await v(200);
+      window.__kall.length = 0;
+      window.__svar = { les_mappe: [{ sti: 'D:/Ny/x.ARW', relativ: 'x.ARW', bytes: 1000 }, { sti: 'D:/Ny/y.ARW', relativ: 'y.ARW', bytes: 3000 }],
+        last_opp: () => new Promise(r => { window.__slipp = r; }) };
+      window.__dialog = [['D:/Ny/x.ARW', 'D:/Ny/y.ARW']];
+      $('last-opp-filer').click(); await v(700);
+      const rader = () => [...document.querySelectorAll('#filer .filrad:not(.hode)')].map(r => [r.classList.contains('paavei') ? 'vei' : 'fil', r.querySelector('.navn').textContent, (r.querySelector('.status') || {}).textContent || '']);
+      const straks = rader();
+      window.__send('framdrift', { id: 'D:/Ny/x.ARW', hentet: 500, total: 1000, status: 'laster' }); await v(50);
+      const halv = [document.querySelector('#filer .filrad.paavei .bar i').style.width, rader()[0][2]];
+      // x er ferdig: lista hentes på nytt, og x står som en vanlig fil (y er fortsatt på vei)
+      const hentFor = window.__kall.filter(k => k.cmd === 'hent_liste').length;
+      window.__svar.hent_liste = { mapper: ${JSON.stringify(MAPPER)}, filer: [...${JSON.stringify(FILER)}, { id: 'n1', filnavn: 'x.ARW', bytes: 1000, mappeId: 'm2', opprettet: '2026-12-19T20:00:00Z' }], konto: { navn: 'Rigg' } };
+      window.__send('framdrift', { id: 'D:/Ny/x.ARW', hentet: 1000, total: 1000, status: 'ferdig' }); await v(900);
+      const etterX = [window.__kall.filter(k => k.cmd === 'hent_liste').length - hentFor, rader()];
+      // Overføringer åpen når jobben blir ferdig: den blir stående (før byttet appen tilbake til mappa)
+      $('vis-overf').click(); await v(150);
+      window.__send('framdrift', { id: 'D:/Ny/y.ARW', hentet: 3000, total: 3000, status: 'ferdig' });
+      window.__slipp({ ok: 2, feil: [] }); await v(900);
+      const overfAapen = $('visning-overf').classList.contains('åpen');
+      window.__svar = {};
+      return { straks, halv, etterX, overfAapen };
+    })()`);
+    sjekk('filene står i mappa med en gang, og venter', pv.straks.filter(r => r[0] === 'vei'), [['vei', 'x.ARW', 'venter'], ['vei', 'y.ARW', 'venter']]);
+    sjekk('linja og teksten følger fila', pv.halv, ['50%', '500 B / 1 kB']);
+    sjekk('en ferdig fil henter lista én gang, og blir en vanlig rad', [pv.etterX[0], pv.etterX[1].filter(r => /^[xy]\.ARW$/.test(r[1])).map(r => r.slice(0, 2))], [1, [['vei', 'y.ARW'], ['fil', 'x.ARW']]]);
+    sjekk('Overføringer blir stående åpen når opplastingen er ferdig', pv.overfAapen, true);
+
     console.log('\n8. Konsoll');
     const konsoll = feil.filter(f => typeof f === 'string' && /Error|error/.test(f));
     sjekk('ingen unntak i konsollen', konsoll.length, 0);

@@ -101,6 +101,13 @@
   .filrad .tall { text-align:right; font-variant-numeric:tabular-nums; color:var(--svak); }
   .filrad .hent { text-align:right; }
   .filrad .hent button { opacity:0; }
+  /* Filene på vei inn i mappa (19/12, Vegard: «de vises ikke før jeg har trykt oppdater»): som radene i Overføringer. */
+  .filrad.paavei .navn { color:var(--svak); }
+  .filrad.paavei .gang { grid-column:3 / 5; display:flex; align-items:center; gap:10px; min-width:0; }
+  .filrad.paavei .gang .bar { flex:1; height:5px; background:rgba(29,29,31,.1); border-radius:999px; overflow:hidden; }
+  .filrad.paavei .gang .bar i { display:block; height:100%; background:var(--grønn); width:0; transition:width .2s; }
+  .filrad.paavei .gang .status { flex:none; max-width:60%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--svak); text-align:right; }
+  .filrad.paavei.feil .gang .status { color:var(--rød, #c0392b); }
   .filrad:hover .hent button { opacity:1; }
   .tom { padding:40px; text-align:center; color:var(--svak); }
   /* Overføringer — egen visning + tynn statuslinje nederst */
@@ -1414,7 +1421,88 @@
     if (aktiv) await invoke('avbryt');
   };
   let sokTekst = '', sokTreffIds = null; // null = ikke i søkemodus
+  // ── Filene på vei inn i mappa (19/12, Vegard: «dro jeg inn filer i mappa, men de vises ikke før jeg har trykt
+  // oppdater … litt på samme måte som i overføringer») ─────────────────────────────────────────────────────────
+  // Opplastinger som venter, går eller står på pause til mappa som vises, står øverst i lista med linja og statusen
+  // fra Overføringer. En mappe som dras inn, er én rad med fremdriften for alle filene i den. Hver fil som blir ferdig,
+  // henter lista på nytt (`hentNyeOpplastede`), så den blir en vanlig rad med én gang — ikke først når hele jobben er
+  // ferdig. Står fila alt i lista (samme navn), vises den bare der.
+  const OPP_FERDIG = new Set(['ferdig', 'hoppet', 'verifisert', 'somProxy', 'utenProxy', 'hoppetNavn', 'endretLokalt']);
+  function paaVeiI(id, filer, barn) {
+    const finnes = new Set(filer.map(f => f.filnavn)), mapperFinnes = new Set(barn.map(m => m.navn));
+    const ut = { filer: [], mapper: [] }, mapper = new Map();
+    for (const j of jobber) {
+      if (j.type !== 'opp' || (j.mappeId || '') !== (id || '') || !['kø', 'laster', 'pauset'].includes(j.status)) continue;
+      for (const f of j.filer) {
+        if (f.hopp) continue;
+        const ledd = (f.relativ || f.filnavn).split('/');
+        if (ledd.length > 1) { if (!mapperFinnes.has(ledd[0])) { if (!mapper.has(ledd[0])) mapper.set(ledd[0], []); mapper.get(ledd[0]).push(f); } }
+        else if (!finnes.has(f.filnavn)) ut.filer.push(f);
+      }
+    }
+    ut.mapper = [...mapper].map(([navn, filer]) => ({ navn, filer }));
+    return ut;
+  }
+  // Linja og teksten for én fil (eller alle filene i en mappe på vei).
+  function veiTall(filer) {
+    let hentet = 0, total = 0, ferdige = 0, feil = null, siste = null;
+    for (const f of filer) {
+      const s = filTilstand.get(f.id); total += f.bytes;
+      if (!s) continue;
+      if (OPP_FERDIG.has(s.status)) { hentet += f.bytes; ferdige++; } else if (s.status === 'feil') feil = s; else { hentet += s.hentet || 0; siste = s; }
+    }
+    return { andel: total ? Math.min(100, hentet / total * 100) : 0, ferdige, feil, siste, total };
+  }
+  function veiRad(navn, filer, erMappe) {
+    const r = document.createElement('div'); r.className = 'filrad paavei' + (erMappe ? ' mappe' : '');
+    r.dataset.vei = filer.map(f => f.id).join('\n');
+    r.innerHTML = `<span class="navn" title="${esc(navn)}">${esc(navn)}</span><span class="tall"${gibAttr(filer.reduce((s, f) => s + f.bytes, 0))}>${fmt(filer.reduce((s, f) => s + f.bytes, 0))}</span><span class="gang"><span class="bar"><i></i></span><span class="status"></span></span>`;
+    oppdaterVeiRad(r, filer, erMappe);
+    return r;
+  }
+  function oppdaterVeiRad(r, filer, erMappe) {
+    const v = veiTall(filer);
+    r.querySelector('.bar i').style.width = `${v.andel}%`;
+    r.classList.toggle('feil', !!v.feil);
+    const st = r.querySelector('.status');
+    st.textContent = erMappe
+      ? `${v.ferdige} / ${filer.length} ${t.filer}`
+      : v.feil ? `✕ ${visFeil(v.feil.feil) || t.feilet}` : v.ferdige ? `✓ ${t.ferdig}` : v.siste ? filStatusTekst(v.siste, true) : t.venter;
+    st.title = st.textContent;
+  }
+  // Raden(e) på vei som har fila `id`, får nye tall (fra `framdrift`).
+  function oppdaterVei(id) {
+    for (const r of document.querySelectorAll('#filer .filrad.paavei')) {
+      const ider = r.dataset.vei.split('\n');
+      if (!ider.includes(id)) continue;
+      const filer = []; for (const j of jobber) if (j.type === 'opp') for (const f of j.filer) if (ider.includes(f.id)) filer.push(f);
+      oppdaterVeiRad(r, filer, r.classList.contains('mappe'));
+    }
+  }
+  // En fil til mappa som vises er ferdig: lista hentes på nytt (høyst hvert tredje sekund, og bare i mappevisningen).
+  let nyeTimer = null, nyeSist = 0;
+  function hentNyeOpplastede() {
+    if (nyeTimer) return;
+    const vent = Math.max(400, 3000 - (Date.now() - nyeSist));
+    nyeTimer = setTimeout(async () => {
+      nyeTimer = null; nyeSist = Date.now();
+      try { data = await invoke('hent_liste', { portal, nokkel, mappe: '' }); $('konto').textContent = kontoTekst(); gibTittel($('konto'), data?.totalBytes || 0); tegnTre(); if (listeSynlig()) velgMappe(valgtMappe); } catch { /* */ }
+    }, vent);
+  }
+  // Fillista står fremme (ikke Overføringer, Innstillinger, Minnekort eller Omdøp): bare da tegnes den på nytt av seg selv
+  // — velgMappe lukker panelene.
+  const listeSynlig = () => visning === 'mappe' && !!data && !document.querySelector('#visning-innst.åpen, #visning-inn.åpen, #visning-omdop.åpen');
+  // Hvilke opplastinger til mappa som vises, som venter eller går: endres det (ny jobb, pause, avbrutt, ferdig), tegnes
+  // lista på nytt, så radene på vei kommer og går.
+  let veiNokkel = '';
+  function veiEndret() {
+    const k = jobber.filter(j => j.type === 'opp' && (j.mappeId || '') === (valgtMappe || '')).map(j => j.id + ':' + j.status).join(',');
+    if (k === veiNokkel) return;
+    veiNokkel = k;
+    if (listeSynlig()) velgMappe(valgtMappe);
+  }
   function velgMappe(id) {
+    veiNokkel = jobber.filter(j => j.type === 'opp' && (j.mappeId || '') === (id || '')).map(j => j.id + ':' + j.status).join(',');
     $('visning-innst').classList.remove('åpen');
     visOverfVisning(false);
     { const forelder = new Map(data.mapper.map(m => [m.id, m.forelderId || ''])); let k = forelder.get(id) || '', v = 0; while (k && v++ < 30) { lukket.delete(k); k = forelder.get(k) || ''; } }
@@ -1433,7 +1521,8 @@
     const el = $('filer'); el.innerHTML = '';
     const barn = (sokTekst || sokTreffIds) ? [] : data.mapper.filter(m => (m.forelderId || '') === id).sort((a, b) => a.navn.localeCompare(b.navn, 'nb'));
     if (sokTekst && !sokTreffIds) el.innerHTML = `<div class="sokhint">${t.sokLokalt}</div>`;
-    if (!filer.length && !barn.length) { el.innerHTML += `<div class="tom">${(sokTekst || sokTreffIds) ? t.sokIngen : t.tomMappe}</div>`; return; }
+    const vei = (sokTekst || sokTreffIds) ? { filer: [], mapper: [] } : paaVeiI(id, filer, barn);
+    if (!filer.length && !barn.length && !vei.filer.length && !vei.mapper.length) { el.innerHTML += `<div class="tom">${(sokTekst || sokTreffIds) ? t.sokIngen : t.tomMappe}</div>`; synligeIds = []; tegnValg(); tegnFolg(); return; }
     const pil = f => sortFelt === f ? `<span class="pil">${sortStig ? '▲' : '▼'}</span>` : '';
     el.innerHTML += `<div class="filrad hode"><span data-sort="navn">${t.navn}${pil('navn')}</span><span class="tall" data-sort="bytes">${t.storrelse}${pil('bytes')}</span><span class="tall" data-sort="opprettet">${t.lastetOpp}${pil('opprettet')}</span><span></span></div>`;
     el.querySelectorAll('[data-sort]').forEach(h => h.onclick = () => { const f = h.dataset.sort; if (sortFelt === f) sortStig = !sortStig; else { sortFelt = f; sortStig = f === 'navn'; if (f === 'opprettet') sortStig = false; } velgMappe(id); });
@@ -1441,6 +1530,8 @@
     // Undermapper som rader øverst (Frame.io-modellen): klikk → inn i mappa.
     const bytesI = new Map(); for (const f of data.filer) bytesI.set(f.mappeId || '', (bytesI.get(f.mappeId || '') || 0) + f.bytes);
     const underAv = mid => { const u = underMapper(mid); let b = 0; for (const [k, v] of bytesI) if (u.has(k)) b += v; return b; };
+    for (const v of vei.mapper) el.appendChild(veiRad(v.navn, v.filer, true));
+    for (const v of vei.filer) el.appendChild(veiRad(v.filnavn, [v], false));
     for (const m of barn) { const r = document.createElement('div'); r.className = 'filrad mappe'; r.innerHTML = `<span class="navn">${esc(m.navn)}</span><span class="tall"${gibAttr(underAv(m.id))}>${fmt(underAv(m.id))}</span><span></span><span class="hent"><button class="btn liten">${t.apneMappe} ›</button></span>`; r.onclick = () => velgMappe(m.id); r.oncontextmenu = e => mappeMeny(e, m.id); el.appendChild(r); }
     for (const f of filer.slice(0, 2000)) {
       const r = document.createElement('div'); r.className = 'filrad'; r.dataset.id = f.id;
@@ -1906,7 +1997,7 @@
         : j.type === 'inn'
         ? await invoke('last_inn', { filer: j.filer.map(f => ({ sti: f.sti, relativ: f.relativ, bytes: f.bytes })), maal: j.maal, reserve: j.reserve || null })
         : await invoke('last_ned', { portal, nokkel, filer: j.filer, maal: j.maal, parallell: Number(P.parNed) || 3, logg: j.logg, jobbnavn: j.navn, konflikt: j.konflikt || 'hopp' });
-      if (j.type === 'opp') { try { data = await invoke('hent_liste', { portal, nokkel, mappe: '' }); $('konto').textContent = kontoTekst(); gibTittel($('konto'), data?.totalBytes || 0); velgMappe(valgtMappe); } catch { /* */ } }
+      if (j.type === 'opp') { try { data = await invoke('hent_liste', { portal, nokkel, mappe: '' }); $('konto').textContent = kontoTekst(); gibTittel($('konto'), data?.totalBytes || 0); tegnTre(); if (listeSynlig()) velgMappe(valgtMappe); } catch { /* */ } }
       j.ok = res.ok; j.feil = res.feil || [];
       // Teksten på brukerens språk. Signalene (Avbrutt, DELING_LAAST) står urørt, så sjekkene under virker som før.
       for (const f of j.feil) if (f && typeof f.feil === 'string') f.feil = feilTekst(f.feil);
@@ -1984,6 +2075,10 @@
     if (ventPaa === j) { ventPaa = null; j.status = 'kø'; j.feil = []; nullstillUferdige(j); }
     aktiv = null; tegnJobber(); lagreKo(); kjørNeste();
   }
+  // Statusteksten for én fil (Overføringer og radene på vei i mappa). `opp`: fila lastes opp.
+  function filStatusTekst(p, opp) {
+    return p.status === 'ferdig' ? `✓ ${t.ferdig}` : p.status === 'hoppet' ? hoppTekst(p, opp) : p.status === 'feil' ? `✕ ${visFeil(p.feil) || t.feilet}` : p.status === 'thumbs' ? t.lagerPreview : p.status === 'hash' ? t.hasher : p.status === 'venterNett' ? t.venterNett : p.status === 'venterDisk' ? t.venterDisk : p.status === 'nyttForsok' ? t.nyttForsok : p.status === 'kobler' ? t.kobler : p.status === 'proxy' ? t.lagerProxy : p.status === 'setter' ? t.setter : p.status === 'fullfor' ? t.fullforer : p.status === 'verifisert' ? `✓ ${t.verifisert}` : p.status === 'utenProxy' ? t.utenProxy : p.status === 'endretLokalt' ? `– ${t.endretLokalt}` : p.status === 'hoppetNavn' ? `– ${t.hoppetNavn}` : `${fmt(p.hentet)} / ${fmt(p.total)}`;
+  }
   await listen('framdrift', ev => {
     const p = ev.payload;
     if (typeof p.feil === 'string') p.feil = feilTekst(p.feil); // signalene urørt; visFeil gjør dem lesbare under
@@ -1991,7 +2086,9 @@
     filTilstand.set(p.id, p);
     const el = document.getElementById('f-' + p.id);
     if (el) { el.className = 'fil ' + (p.status === 'verifisert' ? 'ferdig' : p.status); el.querySelector('.bar i').style.width = p.status === 'ferdig' || p.status === 'hoppet' ? '100%' : `${p.total ? Math.min(100, p.hentet / p.total * 100) : 0}%`; el.querySelector('.status').title = p.status === 'utenProxy' ? t.utenProxyTt : '';
-    el.querySelector('.status').textContent = p.status === 'ferdig' ? `✓ ${t.ferdig}` : p.status === 'hoppet' ? hoppTekst(p, !!aktiv && aktiv.type === 'opp') : p.status === 'feil' ? `✕ ${visFeil(p.feil) || t.feilet}` : p.status === 'thumbs' ? t.lagerPreview : p.status === 'hash' ? t.hasher : p.status === 'venterNett' ? t.venterNett : p.status === 'venterDisk' ? t.venterDisk : p.status === 'nyttForsok' ? t.nyttForsok : p.status === 'kobler' ? t.kobler : p.status === 'proxy' ? t.lagerProxy : p.status === 'setter' ? t.setter : p.status === 'fullfor' ? t.fullforer : p.status === 'verifisert' ? `✓ ${t.verifisert}` : p.status === 'utenProxy' ? t.utenProxy : p.status === 'endretLokalt' ? `– ${t.endretLokalt}` : p.status === 'hoppetNavn' ? `– ${t.hoppetNavn}` : `${fmt(p.hentet)} / ${fmt(p.total)}`; }
+    el.querySelector('.status').textContent = filStatusTekst(p, !!aktiv && aktiv.type === 'opp'); }
+    oppdaterVei(p.id);
+    if (aktiv && aktiv.type === 'opp' && OPP_FERDIG.has(p.status) && (aktiv.mappeId || '') === (valgtMappe || '')) hentNyeOpplastede();
     oppdaterJobbBar(); oppdaterLinje();
   });
   // ── Fart + ETA ────────────────────────────────────────────────────────────
@@ -2188,6 +2285,7 @@
   }
 
   function tegnJobber() {
+    veiEndret();
     const p = $('overf-panel'); p.innerHTML = `<div class="jobbrad hode"><span>${t.navn}</span><span class="tall">${t.kolFiler}</span><span class="tall">${t.storrelse}</span><span>${t.kolStatus}</span><span></span></div>`;
     if (!jobber.length) { p.innerHTML += `<div class="tom">${t.ingenOverf}</div>`; oppdaterLinje(); return; }
     for (const j of jobber) {
