@@ -5,8 +5,8 @@
 //
 // Det som bor her: klientene og takene, omforsøk og venting på nettet, stoppvakten og struperen,
 // opplasting (enkel PUT, multipart med gjenopptak, forkast, økt), nedlasting med Transfers regler,
-// kobling, mapper og delinger. Det som IKKE bor her: ffmpeg og avspillingskopien, Tauri, køen og
-// grensesnittet. Appen kobler seg på gjennom to traits — `Melder` (framdrift) og `Etterarbeid`
+// kobling, mapper og delinger — og fra 0.3.0 avspillingskopien, plakaten og stripa for video (`video`, med ffmpeg fra
+// appen). Det som IKKE bor her: selve ffmpeg, Tauri, køen og grensesnittet. Appen kobler seg på gjennom to traits — `Melder` (framdrift) og `Etterarbeid`
 // (avspillingskopi og videofelt før fullfør).
 //
 // T2 (24/10): det rawMotion trenger — `Klient` (i stedet for ua-parameterne), typet `Feil`, `opplasting::Kilde`,
@@ -32,6 +32,7 @@ pub mod nett;
 pub mod opplasting;
 pub mod sjekksum;
 pub mod skap;
+pub mod video;
 #[cfg(any(test, feature = "testportal"))]
 pub mod testportal;
 #[cfg(test)]

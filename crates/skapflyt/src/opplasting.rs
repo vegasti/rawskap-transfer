@@ -1098,16 +1098,23 @@ async fn avbryt_nokler(k: &Klient, nokler: &[String]) -> bool {
 /// nett-hikk der ga et kort uten avspillingskopi — og for ProRes RAW finnes ingen annen vei til en:
 /// verken Stream eller Rawcode kan lage den. Returnerer størrelsen, eller None om den ikke kom opp.
 pub async fn put_proxy(bare: &reqwest::Client, portal: &str, put_url: &str, sti: &Path) -> Option<u64> {
+    put_proxy_med(bare, portal, put_url, sti, None, None).await
+}
+
+/// Som `put_proxy`, med appens fartsgrense og «Avbryt» (22/12): en time video er flere GB kopi, og den skal ikke gå
+/// utenom en grense brukeren har satt.
+pub async fn put_proxy_med(bare: &reqwest::Client, portal: &str, put_url: &str, sti: &Path, struper: Option<Arc<Struper>>, stopp: Option<Stopp>) -> Option<u64> {
     let n = tokio::fs::metadata(sti).await.ok()?.len();
     if n <= 10_000 { return None; }
-    let ingen_grense = Struper::ny(Arc::new(AtomicU64::new(0)));
-    let aldri = Stopp { global: Arc::new(AtomicBool::new(false)), sett: Arc::new(std::sync::Mutex::new(Default::default())), id: String::new() };
+    let struper = struper.unwrap_or_else(|| Struper::ny(Arc::new(AtomicU64::new(0))));
+    let stopp = stopp.unwrap_or_else(|| Stopp { global: Arc::new(AtomicBool::new(false)), sett: Arc::new(std::sync::Mutex::new(Default::default())), id: String::new() });
     for forsok in 0..4u32 {
+        if stopp.av() { return None; }
         let f = tokio::fs::File::open(sti).await.ok()?;
         let sendt = Arc::new(AtomicU64::new(0));
         let s2 = sendt.clone();
-        let strom = fil_strom(f, ingen_grense.clone(), aldri.clone(), None, move |b| { s2.fetch_add(b, Ordering::Relaxed); });
-        let svar = med_stoppvakt(&sendt, None, bare.put(put_url).header(reqwest::header::CONTENT_TYPE, "video/mp4").header(reqwest::header::CONTENT_LENGTH, n).body(reqwest::Body::wrap_stream(strom)).send()).await;
+        let strom = fil_strom(f, struper.clone(), stopp.clone(), None, move |b| { s2.fetch_add(b, Ordering::Relaxed); });
+        let svar = med_stoppvakt(&sendt, Some(&stopp), bare.put(put_url).header(reqwest::header::CONTENT_TYPE, "video/mp4").header(reqwest::header::CONTENT_LENGTH, n).body(reqwest::Body::wrap_stream(strom)).send()).await;
         let feil = match svar {
             Some(Ok(r)) if r.status().is_success() => return Some(n),
             Some(Ok(r)) => {
@@ -1120,8 +1127,8 @@ pub async fn put_proxy(bare: &reqwest::Client, portal: &str, put_url: &str, sti:
         };
         log::warn!("proxy-opplasting forsøk {} feilet: {feil}", forsok + 1);
         if forsok < 3 {
-            vent_paa_nett(portal, None, &|| {}).await;
-            sov(pause_foer_forsok(forsok), None).await;
+            vent_paa_nett(portal, Some(&stopp), &|| {}).await;
+            sov(pause_foer_forsok(forsok), Some(&stopp)).await;
         }
     }
     None

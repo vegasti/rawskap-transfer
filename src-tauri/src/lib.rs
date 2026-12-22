@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_shell::ShellExt;
-use base64::Engine;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 // Nett, opplasting, gjenopptak, nedlasting, kobling, mapper og delinger bor i craten skapflyt
 // (crates/skapflyt, S1 24/10). Her er Tauri-kommandoene, køens jobber, ffmpeg og alt lokalt.
 use skapflyt::innlesing::{self, Kildefil};
-use skapflyt::{enkel_klient, last_ned_med_forsok, mime_fra, nettfeil, pause_foer_forsok, put_proxy, resume_dir, sikre_mappe, sov, trygt_navn, urlenc, Etterarbeid, Feil, Framdrift, Klient, Konto, Melder, Stopp, Struper, Valg};
+use skapflyt::video::{self, er_video, rand_suffiks, Ffmpeg};
+use skapflyt::{enkel_klient, last_ned_med_forsok, nettfeil, pause_foer_forsok, resume_dir, sikre_mappe, sov, trygt_navn, urlenc, Etterarbeid, Feil, Framdrift, Klient, Konto, Melder, Stopp, Struper, Valg};
 pub use skapflyt::{Fil, OppFil, SjekkFil};
 
 /// Logg per jobb (valgfritt, Frame.io-stil): én fil i målmappa med start/ferdig
@@ -176,13 +176,8 @@ async fn kobling_poll(portal: String, kode: String, hemmelighet: String) -> Resu
     Ok(skapflyt::kobling_poll(&portal, &kode, &hemmelighet).await?)
 }
 
-// ── VIDEO via ffmpeg-sidecar (22/8, Vegards valg): poster + scrubbe-sprite +
-// varighet/mål — SAMME kontrakt som nettleseren sender i fullfør, så serveren
-// er uendret. ffmpeg (LGPL-bygg) ligger som sidecar; ffprobe droppet (115 MB)
-// — metadata leses fra `ffmpeg -i` sin stderr.
-struct VideoInfo { bredde: u32, hoyde: u32, varighet: f64, poster: Option<String>, sprite: Option<String>, frames: u32 }
-
-fn er_video(navn: &str) -> bool { mime_fra(navn).starts_with("video/") || navn.to_ascii_lowercase().ends_with(".mxf") }
+// ── VIDEO via ffmpeg-sidecar (22/8, Vegards valg). Avspillingskopien, plakaten, stripa, målene og de lokale proxyene
+// bor i skapflyt::video fra 22/12, så Rawbyte lager NØYAKTIG det samme. Her er bare sidecaren.
 
 /// Appen sett fra skapflyt: framdriften går ut som Tauri-hendelsen «framdrift», og etterarbeidet
 /// før fullfør (avspillingskopi, plakat, stripe) kjøres med ffmpeg-sidecaren.
@@ -196,15 +191,7 @@ impl Melder for App {
     fn framdrift(&self, f: Framdrift) { let _ = self.0.emit("framdrift", f); }
 }
 
-/// Det videoløypa trenger av appen i tillegg til framdriften: å kjøre ffmpeg.
-///
-/// Egen trait (0.3.0) så løypa kan kjøres uten en ekte Tauri-app (se skapflyt::Melder for hvorfor
-/// en falsk Tauri-app ikke går). Før S1 het framdrift + ffmpeg sammen `Kanal`; framdriften er nå
-/// cratens `Melder`, og bare ffmpeg er igjen her.
-trait Kanal: Melder {
-    fn ffmpeg(&self, args: &[String]) -> impl std::future::Future<Output = Result<(Vec<u8>, String), String>> + Send;
-}
-impl Kanal for App {
+impl Ffmpeg for App {
     fn ffmpeg(&self, args: &[String]) -> impl std::future::Future<Output = Result<(Vec<u8>, String), String>> + Send {
         let cmd = self.0.shell().sidecar("ffmpeg").map(|c| c.args(args));
         async move {
@@ -220,258 +207,14 @@ impl Kanal for App {
 /// stripe, mål og varighet.
 impl Etterarbeid for App {
     fn avspillingskopi(&self, bare: &reqwest::Client, portal: &str, sti: &str, navn: &str, proxy_put: &str, bytes: u64) -> impl std::future::Future<Output = Option<u64>> + Send {
-        lag_proxy_hvis_video(self, bare, portal, sti, navn, proxy_put, bytes)
+        video::avspillingskopi(self, bare, portal, sti, navn, proxy_put, bytes)
     }
-
-    /// Ingen proxy Å sende? Si HVORFOR når grunnen er at formatet ikke kan leses (ProRes RAW):
-    /// serveren dropper da Stream-forsøket, og fila meldes «utenProxy». Proben er billig.
     fn ulesbar_video(&self, sti: &str, navn: &str) -> impl std::future::Future<Output = bool> + Send {
-        async move {
-            if !er_video(navn) { return false; }
-            let (_, e) = ffmpeg_ut(self, &["-hide_banner".into(), "-i".into(), sti.to_string()]).await.unwrap_or_default();
-            probe_ubrukelig(&e)
-        }
+        video::ulesbar_video(self, sti, navn)
     }
-
     fn videofelt(&self, sti: &str, navn: &str, bytes: u64, body: &mut serde_json::Value) -> impl std::future::Future<Output = ()> + Send {
-        async move {
-            if er_video(navn) {
-                let _ = self.framdrift(Framdrift { id: sti.to_string(), hentet: bytes, total: bytes, status: "thumbs".into(), feil: None });
-                let mut vi = video_info(self, sti).await;
-                // Ingen plakat (ProRes RAW: strømmen kan ikke leses)? Den lokale
-                // proxyen kan. Bildene hentes derfra; MÅL og VARIGHET beholdes fra
-                // originalens container — kortet skal si 8192x4320, ikke 1024x540.
-                if vi.poster.is_none() {
-                    if let Some(lp) = finn_lokal_proxy(sti) {
-                        let vp = video_info(self, &lp).await;
-                        vi.poster = vp.poster;
-                        vi.sprite = vp.sprite;
-                        vi.frames = vp.frames;
-                        if vi.varighet <= 0.0 { vi.varighet = vp.varighet; }
-                        if vi.bredde == 0 { vi.bredde = vp.bredde; vi.hoyde = vp.hoyde; }
-                    }
-                }
-                if vi.bredde > 0 { body["bredde"] = serde_json::json!(vi.bredde); body["hoyde"] = serde_json::json!(vi.hoyde); }
-                if vi.varighet > 0.0 { body["varighet"] = serde_json::json!(vi.varighet); }
-                if let Some(p) = vi.poster { body["posterBase64"] = serde_json::json!(p); }
-                if let Some(sp) = vi.sprite { body["spriteBase64"] = serde_json::json!(sp); body["spriteFrames"] = serde_json::json!(vi.frames); }
-            }
-        }
+        video::videofelt(self, sti, navn, bytes, body)
     }
-}
-
-async fn ffmpeg_ut<K: Kanal>(app: &K, args: &[String]) -> Result<(Vec<u8>, String), String> { app.ffmpeg(args).await }
-
-fn parse_varighet(stderr: &str) -> f64 {
-    if let Some(i) = stderr.find("Duration: ") {
-        let t = &stderr[i + 10..]; let t = t.split(',').next().unwrap_or("").trim();
-        let d: Vec<f64> = t.split(':').filter_map(|x| x.trim().parse::<f64>().ok()).collect();
-        if d.len() == 3 { return d[0] * 3600.0 + d[1] * 60.0 + d[2]; }
-    }
-    0.0
-}
-fn parse_dim(stderr: &str) -> (u32, u32) {
-    for linje in stderr.lines().filter(|l| l.contains("Video:")) {
-        for ord in linje.split(|c: char| c == ' ' || c == ',') {
-            if let Some((a, b)) = ord.split_once('x') {
-                if let (Ok(w), Ok(h)) = (a.parse::<u32>(), b.parse::<u32>()) { if w >= 16 && h >= 16 { return (w, h); } }
-            }
-        }
-    }
-    (0, 0)
-}
-
-/// Er den ferdige proxyen faktisk hele klippet — eller bare de første bildene?
-///
-/// ⚠ 31/8: ffmpeg dekoder DJIs ProRes RAW HQ (aprh) bare ett bilde inn i fila
-/// («unspecified pixel format», gjelder både vår nightly og 8.1.1), og
-/// AVSLUTTER MED KODE 0. Resultatet er en 25 kB mp4 på 0,08 sekunder — som
-/// passerte den gamle vakta på 10 kB og ble lastet opp og merket «klar».
-/// En proxy som lyver om at den er klippet er verre enn ingen proxy: da vet
-/// serveren i det minste at fila trenger behandling.
-/// Fikk ffmpeg i det hele tatt åpnet videostrømmen?
-///
-/// ⚠ 31/8: på DJIs ProRes RAW gir mov-demukseren bare 2 pakker — men den LESER
-/// HELE FILA først (målt: 13,49 av 13,50 GB, 65 s). Appen kjørte fire slike
-/// passeringer per klipp — probe, proxy, plakat, sprite — altså ~76 GB lesing
-/// over nettverket for å produsere ingenting. Vegards A013C0036 (19 GB) sto
-/// to timer i etterbehandling mens de andre opplastingene delte båndbredden.
-///
-/// Probe-linja sier det rett ut, og den er billig. Sier den dette, hopper vi
-/// over ALT lokalt arbeid og lar serveren om fila. Bredde/høyde/varighet
-/// leses fortsatt ut — de kommer fra containeren og er riktige.
-fn probe_ubrukelig(stderr: &str) -> bool {
-    stderr.contains("Could not find codec parameters")
-}
-
-async fn proxy_holder<K: Kanal>(app: &K, ut: &str, kilde: f64) -> bool {
-    if tokio::fs::metadata(ut).await.map(|m| m.len() <= 10_000).unwrap_or(true) { return false; }
-    if kilde <= 0.0 { return true; }  // ukjent kilde — da er størrelsen alt vi har, som før
-    let Ok((_, err)) = ffmpeg_ut(app, &["-hide_banner".into(), "-i".into(), ut.into()]).await else { return true };
-    // 90 %: et par bilder kan falle av i enden uten at proxyen er ubrukelig.
-    parse_varighet(&err) >= kilde * 0.9
-}
-
-/// Finn en proxy brukeren allerede har laget for dette klippet (0.2.0, Vegard:
-/// «jeg lager ofte proxies lokalt, så det er ofte unødvendig å lage disse på
-/// nytt»). Ren filsystem-titting — billig nok til å kalles i hver løype.
-/// Mønstrene, i prioritert rekkefølge:
-///   1. DJI:      <mappe>/<stamme>.LRF (Mavic legger lavoppløst opptak ved
-///                siden av masteren — det ER en proxy)
-///   2. Enkelt:   <mappe>/Proxy|Proxies/<stamme>[_Proxy].mov|mp4 (Premiere &
-///                håndlagde oppsett)
-///   3. Resolve:  <forfar>/Proxy/ProxyMedia/<kildens sti fra volumroten>/
-///                <stamme>.mov|mp4 — Resolve SPEILER hele kildestien under
-///                ProxyMedia (verifisert mot Vegards Rakettnatt-oppsett 31/8)
-fn finn_lokal_proxy(sti: &str) -> Option<String> {
-    let p = std::path::Path::new(sti);
-    let (dir, stem) = (p.parent()?, p.file_stem()?.to_str()?.to_string());
-    let fins = |c: std::path::PathBuf| if c.is_file() { Some(c.to_string_lossy().to_string()) } else { None };
-    for e in ["LRF", "lrf"] {
-        if let Some(t) = fins(dir.join(format!("{stem}.{e}"))) { return Some(t); }
-    }
-    let navn: Vec<String> = ["mov", "mp4"].iter()
-        .flat_map(|e| [format!("{stem}.{e}"), format!("{stem}_Proxy.{e}")]).collect();
-    for m in ["Proxy", "Proxies"] {
-        for n in &navn { if let Some(t) = fins(dir.join(m).join(n)) { return Some(t); } }
-    }
-    // Kildemappa uten stasjonsprefiks/rot — det Resolve speiler under ProxyMedia.
-    let rel: std::path::PathBuf = dir.components()
-        .filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
-    let mut a = Some(dir);
-    for _ in 0..8 {
-        let Some(base) = a else { break };
-        let pm = base.join("Proxy").join("ProxyMedia");
-        if pm.is_dir() {
-            for n in &navn {
-                if let Some(t) = fins(pm.join(&rel).join(n)) { return Some(t); }
-                if let Some(t) = fins(pm.join(n)) { return Some(t); }
-            }
-        }
-        a = base.parent();
-    }
-    None
-}
-
-async fn video_info<K: Kanal>(app: &K, sti: &str) -> VideoInfo {
-    let mut v = VideoInfo { bredde: 0, hoyde: 0, varighet: 0.0, poster: None, sprite: None, frames: 0 };
-    let (_, err) = match ffmpeg_ut(app, &["-hide_banner".into(), "-i".into(), sti.into()]).await { Ok(x) => x, Err(_) => return v };
-    v.varighet = parse_varighet(&err);
-    let (w, h) = parse_dim(&err); v.bredde = w; v.hoyde = h;
-    // Målene og varigheten er gode (de kommer fra containeren) — men å be om
-    // bilder ut av en strøm ffmpeg ikke fikk åpnet koster en full gjennomlesing
-    // per forsøk og gir ingenting.
-    if probe_ubrukelig(&err) { return v; }
-    // Poster: midten, men maks 5 s inn (som nettleseren). Maks 1280 bred.
-    let t = if v.varighet > 0.0 { (v.varighet / 2.0).min(5.0) } else { 1.0 };
-    // Binær ut via stdout ødelegges av shell-pluginens tekstbehandling (22/8:
-    // «glitch-poster») — skriv til temp-fil og les den.
-    // ⚠ Unikt navn per KALL, ikke per prosess (0.3.0) — se rand_suffiks.
-    let tmp = std::env::temp_dir().join(format!("rawskap-poster-{}.jpg", rand_suffiks()));
-    if ffmpeg_ut(app, &["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(), "-ss".into(), format!("{t:.2}"), "-i".into(), sti.into(), "-frames:v".into(), "1".into(), "-vf".into(), "scale='min(1280,iw)':-2".into(), "-q:v".into(), "4".into(), tmp.to_string_lossy().to_string()]).await.is_ok() {
-        if let Ok(jpg) = tokio::fs::read(&tmp).await { if jpg.len() > 1000 { v.poster = Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpg))); } }
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
-    // Sprite: N = clamp(round(dur), 12, 48) frames jevnt fordelt, 200 px høye, vannrett stripe.
-    if v.varighet > 0.5 {
-        let n = (v.varighet.round() as u32).clamp(12, 48);
-        let fps = n as f64 / v.varighet;
-        let vf = format!("fps={fps:.6},scale=-2:200,tile={n}x1");
-        let tmp = std::env::temp_dir().join(format!("rawskap-sprite-{}.jpg", rand_suffiks()));
-        if ffmpeg_ut(app, &["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(), "-i".into(), sti.into(), "-vf".into(), vf, "-frames:v".into(), "1".into(), "-q:v".into(), "5".into(), tmp.to_string_lossy().to_string()]).await.is_ok() {
-            if let Ok(jpg) = tokio::fs::read(&tmp).await { if jpg.len() > 1000 { v.sprite = Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpg))); v.frames = n; } }
-            let _ = tokio::fs::remove_file(&tmp).await;
-        }
-    }
-    v
-}
-
-/// Lager en H.264-avspillingsproxy lokalt og laster den opp til lageret.
-///
-/// HVORFOR HER (30/8, Vegard): uten dette blir en ProRes-master hentet av
-/// Cloudflare Stream (som feiler på formatet) og DERETTER lastet ned igjen av
-/// Rawcode for lokal enkoding — for en 8K ProRes RAW-fil er det to ganger 8 GB
-/// for én klipp. Appen har allerede ffmpeg OG fila på disk; den lager jo
-/// plakaten og spriten fra den. Da er det her proxyen hører hjemme.
-///
-/// Returnerer størrelsen på proxyen, eller None om noe røk — en manglende
-/// proxy skal ALDRI velte selve opplastingen. Da faller vi tilbake til den
-/// gamle løypa (Stream/Rawcode), som fortsatt virker.
-async fn lag_og_last_opp_proxy<K: Kanal>(app: &K, bare: &reqwest::Client, portal: &str, sti: &str, put_url: &str, id: &str, total: u64, kilde_varighet: f64, prov_remux: bool) -> Option<u64> {
-    // `sti` ≠ `id` betyr at kilden er en LOKAL proxy (Resolve/LRF) — si det i
-    // fasen, så brukeren ser hvorfor dette steget plutselig går på sekunder.
-    let lokal = sti != id;
-    let _ = app.framdrift(Framdrift { id: id.to_string(), hentet: total, total, status: if lokal { "proxyLokal".into() } else { "proxy".into() }, feil: None });
-    let ut = std::env::temp_dir().join(format!("rawskap-proxy-{}.mp4", rand_suffiks()));
-    let ut_s = ut.to_string_lossy().to_string();
-    // REMUX-VEIEN: kilden er alt H.264 ≤1920 — bare bytt container og legg
-    // faststart-flagget. Feiler den (rart lydspor, korrupt fil), faller vi
-    // videre til full enkoding under.
-    if prov_remux {
-        let args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-i", sti,
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", &ut_s]
-            .iter().map(|s| s.to_string()).collect();
-        if ffmpeg_ut(app, &args).await.is_ok() && proxy_holder(app, &ut_s, kilde_varighet).await {
-            let svar = put_proxy(bare, portal, put_url, &ut).await;
-            let _ = tokio::fs::remove_file(&ut).await;
-            return svar;
-        }
-        let _ = tokio::fs::remove_file(&ut).await;
-    }
-
-    // MASKINVARE-ENKODING FØRST. Å skalere 8K ned til 1080p på CPU tar minutter
-    // per klipp; NVENC/VideoToolbox gjør det i sanntid eller raskere. libx264
-    // står sist som reservevei — den finnes ALLTID, og maskinvare-enkoderen kan
-    // mangle (Mac uten VideoToolbox-støtte for kilden, driverfeil, virtuell
-    // maskin). Vi prøver etter tur og tar den første som gir en fil.
-    // ⚠ IKKE libx264: den innebygde ffmpeg-en er en LGPL-build, og x264 er GPL —
-    // «Unknown encoder 'libx264'» (målt 30/8). Reserveveien er libopenh264, som
-    // ER med i LGPL-builder. Den tar ikke -crf, bare bitrate.
-    #[cfg(target_os = "macos")]
-    let enkodere: &[(&str, &[&str])] = &[
-        ("h264_videotoolbox", &["-q:v", "55"]),
-        ("libopenh264", &["-b:v", "8M"]),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let enkodere: &[(&str, &[&str])] = &[
-        ("h264_nvenc", &["-preset", "p4", "-rc", "vbr", "-cq", "26", "-b:v", "0"]),
-        ("libopenh264", &["-b:v", "8M"]),
-    ];
-
-    let mut ok = false;
-    for (enk, kvalitet) in enkodere {
-        let mut args: Vec<String> = vec![
-            "-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into(),
-            "-i".into(), sti.into(),
-            // 1080p-tak. `-2` runder høyden til partall — H.264 krever det.
-            "-vf".into(), "scale='min(1920,iw)':-2".into(),
-            "-c:v".into(), (*enk).into(),
-        ];
-        args.extend(kvalitet.iter().map(|s| (*s).into()));
-        args.extend([
-            "-pix_fmt".into(), "yuv420p".into(), "-movflags".into(), "+faststart".into(),
-            "-c:a".into(), "aac".into(), "-b:a".into(), "128k".into(),
-            ut_s.clone(),
-        ]);
-        if ffmpeg_ut(app, &args).await.is_ok() && proxy_holder(app, &ut_s, kilde_varighet).await { ok = true; break; }
-        let _ = tokio::fs::remove_file(&ut).await;
-    }
-    if !ok { let _ = tokio::fs::remove_file(&ut).await; return None; }
-    let svar = put_proxy(bare, portal, put_url, &ut).await;
-    let _ = tokio::fs::remove_file(&ut).await;
-    svar
-}
-
-/// Unikt suffiks for temp-filer.
-///
-/// ⚠ Prosess-id alene er IKKE unikt (fikset 0.3.0): opptil seks filer lastes opp samtidig i samme
-/// prosess, og to videoer som ble ferdige samtidig skrev plakaten og spriten sin til SAMME temp-fil
-/// — med feil plakat på feil video som resultat. Telleren gjør hvert kall unikt.
-fn rand_suffiks() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static TELLER: AtomicU64 = AtomicU64::new(0);
-    let ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) % 1_000_000;
-    format!("{}-{ns}-{}", std::process::id(), TELLER.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Hvilke av disse filene finnes IKKE i nedlastingsmappa? Grunnlaget for «N nye» og «Last ned nye»
@@ -481,52 +224,16 @@ async fn mangler_lokalt(rot: String, filer: Vec<SjekkFil>) -> Result<Vec<String>
     Ok(skapflyt::mangler_lokalt(&rot, filer).await?)
 }
 
-/// Bare video, og bare når serveren faktisk tilbød en proxy-URL.
-async fn lag_proxy_hvis_video<K: Kanal>(app: &K, bare: &reqwest::Client, portal: &str, sti: &str, navn: &str, put_url: &str, total: u64) -> Option<u64> {
-    if put_url.is_empty() || !er_video(navn) { return None; }
-    // Original-proben er billig (bare container-hodene) og gir fasiten:
-    // varighet + om strømmen i det hele tatt kan leses.
-    let (_, e) = ffmpeg_ut(app, &["-hide_banner".into(), "-i".into(), sti.into()]).await.unwrap_or_default();
-    let orig_lesbar = !probe_ubrukelig(&e);
-    let orig_var = parse_varighet(&e);
-    // LOKAL PROXY FØRST: har brukeren alt laget en (Resolve/LRF/Premiere), er
-    // det bortkastet å enkode masteren på nytt — og for ProRes RAW er det
-    // ENESTE vei til en avspillingskopi i det hele tatt. Kandidaten må dekke
-    // klippet (≥90 % av varigheten), ellers later vi som den ikke finnes.
-    if let Some(lp) = finn_lokal_proxy(sti) {
-        let (_, pe) = ffmpeg_ut(app, &["-hide_banner".into(), "-i".into(), lp.clone()]).await.unwrap_or_default();
-        let p_var = parse_varighet(&pe);
-        if !probe_ubrukelig(&pe) && (orig_var <= 0.0 || p_var >= orig_var * 0.9) {
-            // Alt H.264 i spillbar størrelse? Da holder en remux — sekunder,
-            // ikke minutter, og ingen generasjon tapt kvalitet.
-            let (w, _) = parse_dim(&pe);
-            let remux = pe.contains("Video: h264") && w > 0 && w <= 1920;
-            let fasit = if orig_var > 0.0 { orig_var } else { p_var };
-            if let Some(n) = lag_og_last_opp_proxy(app, bare, portal, &lp, put_url, sti, total, fasit, remux).await { return Some(n); }
-        }
-    }
-    if !orig_lesbar { return None; }
-    lag_og_last_opp_proxy(app, bare, portal, sti, put_url, sti, total, orig_var, false).await
-}
-
 #[tauri::command]
 async fn last_opp(app: AppHandle, tilstand: State<'_, Tilstand>, portal: String, nokkel: String, filer: Vec<OppFil>, mappe_id: String, parallell: usize) -> Result<serde_json::Value, String> {
     let app = App(app);
     tilstand.avbryt.store(false, Ordering::Relaxed);
     // DJI legger X.LRF (lavoppløst opptak) ved siden av X.MOV — det ER en
     // proxy. Ligger BEGGE i jobben, blir LRF-en avspillingskopi for MOV-en
-    // (finn_lokal_proxy finner den i proxy-steget) i stedet for å bli et eget,
+    // (video::finn_lokal_proxy finner den i proxy-steget) i stedet for å bli et eget,
     // uspillbart kort i skapet. En jobb med bare LRF-er røres ikke: da har
     // brukeren valgt dem med vilje.
-    let video_stammer: std::collections::HashSet<String> = filer.iter()
-        .filter(|f| er_video(&f.sti) && !f.sti.to_ascii_lowercase().ends_with(".lrf"))
-        .filter_map(|f| std::path::Path::new(&f.sti).with_extension("").to_str().map(|s| s.to_ascii_lowercase()))
-        .collect();
-    let (som_proxy, filer): (Vec<OppFil>, Vec<OppFil>) = filer.into_iter().partition(|f| {
-        f.sti.to_ascii_lowercase().ends_with(".lrf")
-            && std::path::Path::new(&f.sti).with_extension("").to_str()
-                .map(|s| video_stammer.contains(&s.to_ascii_lowercase())).unwrap_or(false)
-    });
+    let (som_proxy, filer) = video::skill_lrf(filer);
     for f in &som_proxy {
         let _ = app.framdrift(Framdrift { id: f.sti.clone(), hentet: f.bytes, total: f.bytes, status: "somProxy".into(), feil: None });
     }
@@ -1049,20 +756,19 @@ async fn lenk_en(app: &App, k: &reqwest::Client, bare: &reqwest::Client, portal:
     let har_plakat = d["harPlakat"].as_bool().unwrap_or(true);
     // Den valgte fila må kunne leses og dekke klippet — samme krav som
     // automatikken stiller til sine kandidater.
-    let (_, pe) = ffmpeg_ut(app, &["-hide_banner".into(), "-i".into(), sti.to_string()]).await.unwrap_or_default();
-    if probe_ubrukelig(&pe) { return Err("Fila kan ikke leses som video".into()); }
-    let p_var = parse_varighet(&pe);
+    let pe = video::probe(app, sti).await;
+    if video::probe_ubrukelig(&pe) { return Err("Fila kan ikke leses som video".into()); }
+    let p_var = video::parse_varighet(&pe);
     if fasit > 0.0 && p_var > 0.0 && p_var < fasit * 0.9 {
         return Err(format!("Proxyen dekker bare {:.0} av {:.0} sekunder — er det riktig fil?", p_var, fasit));
     }
-    let (w, _) = parse_dim(&pe);
-    let remux = pe.contains("Video: h264") && w > 0 && w <= 1920;
-    let n = lag_og_last_opp_proxy(app, bare, portal, sti, &put, sti, 0, if fasit > 0.0 { fasit } else { p_var }, remux).await
+    let remux = video::kan_remuxes(&pe);
+    let n = video::lag_og_last_opp_proxy(app, bare, portal, sti, &put, sti, 0, if fasit > 0.0 { fasit } else { p_var }, remux).await
         .ok_or("Fikk ikke laget avspillingskopi av fila")?;
     let mut body = serde_json::json!({ "action": "proxy-lenk-fullfor", "id": asset_id, "proxyStorrelse": n });
     // Mangler kortet plakat, kan den lokale proxyen levere den også.
     if !har_plakat {
-        let vi = video_info(app, sti).await;
+        let vi = video::video_info(app, sti).await;
         if let Some(po) = vi.poster { body["posterBase64"] = serde_json::json!(po); }
         if let Some(sp) = vi.sprite { body["spriteBase64"] = serde_json::json!(sp); body["spriteFrames"] = serde_json::json!(vi.frames); }
     }

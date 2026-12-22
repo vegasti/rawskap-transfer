@@ -1,6 +1,6 @@
 [package]
 name = "skapflyt"
-version = "0.2.1"
+version = "0.3.0"
 description = "Overføringsmotoren fra Rawbyte Transfer: nett, opplasting med gjenopptak, nedlasting, kobling, mapper og delinger mot Rawbyte"
 authors = ["Raw Studios AS"]
 license = "MIT"
@@ -28,3 +28,4 @@ futures-util = "0.3"
 bytes = "1"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 dirs = "6"
+base64 = "0.22"
