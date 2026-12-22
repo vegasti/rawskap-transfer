@@ -102,6 +102,8 @@ pub async fn last_ned_en<K: Melder>(
         s if (200..300).contains(&s) => url.clone(), // ikke R2 (Drive) → strøm fra portalen
         s => return Err(Feil::server(s, format!("Portalen svarte {s}"))),
     };
+    // Svarte adressen med selve fila (ingen 302), står bytene på vent i dette svaret mens den hentes på nytt under.
+    drop(r);
     // 2) R2 med Range fra der vi slapp.
     // ⚠ Nøkkelen følger BARE egne skap-filer (tom `fil.url` = portalens original-rute). En delingsfil har adressen fra
     // delingslista — fra en innlimt lenke kunne den peke på en hvilken som helst vert, og et 2xx-svar sendte da
