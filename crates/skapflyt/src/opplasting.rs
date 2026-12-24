@@ -99,6 +99,8 @@ pub struct Fil {
     pub utgavenotat: Option<String>,
     /// Ekstra felt til fullfør (rawmotion, bredde, hoyde …). Overstyrer aldri feltene craten selv setter.
     pub felt: serde_json::Map<String, serde_json::Value>,
+    /// Ekstra felt til presign og multipart-start (mobilappens `konto`). Overstyrer aldri feltene craten selv setter.
+    pub start_felt: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Fil {
@@ -498,10 +500,11 @@ fn forsjekk_avslag(lop: &Lop<'_, impl Melder>, kode: &str, d: &serde_json::Value
     Feil::VersjonAv { kode: kode.to_string(), ryddet: true, id: None, tekst: d["error"].as_str().unwrap_or("Kunne ikke lage en ny versjon av fila").to_string() }
 }
 
-/// Feltene presign og multipart-start har til felles utover det de alltid sendte: tags og versjonAv, bare når de er satt.
+/// Feltene presign og multipart-start har til felles utover det de alltid sendte: tags, versjonAv og start_felt, bare når de er satt.
 fn legg_til_start(body: &mut serde_json::Value, fil: &Fil) {
     if !fil.tags.is_empty() { body["tags"] = serde_json::json!(fil.tags); }
     if let Some(v) = fil.versjon_av.as_deref().filter(|v| !v.is_empty()) { body["versjonAv"] = serde_json::json!(v); }
+    for (n, v) in &fil.start_felt { if body.get(n).is_none() { body[n] = v.clone(); } }
 }
 
 /// Starter en fersk multipart og gir resume-tilstanden tilbake.

@@ -303,6 +303,8 @@ fn tags_opptaksdato_og_felt_sendes() {
         fil.sist_endret_ms = Some(1_700_000_000_000);
         fil.felt.insert("rawmotion".into(), serde_json::json!({ "bilder": 300 }));
         fil.felt.insert("filnavn".into(), serde_json::json!("skal-ikke-vinne.bin"));
+        fil.start_felt.insert("konto".into(), serde_json::json!("recKonto000000001"));
+        fil.start_felt.insert("mappeId".into(), serde_json::json!("skal-ikke-vinne"));
         last_opp(&app, &klient(&m), &fil, &valg("felt"), &stopp("x")).await.unwrap();
         let l = m.lager.lock().unwrap();
         let (presign, fullfor) = (&l.handlinger("presign")[0], &l.handlinger("fullfor")[0]);
@@ -311,6 +313,8 @@ fn tags_opptaksdato_og_felt_sendes() {
         assert_eq!((presign["sistEndret"].as_u64(), fullfor["sistEndret"].as_u64()), (Some(1_700_000_000_000), Some(1_700_000_000_000)));
         assert_eq!(fullfor["rawmotion"]["bilder"], 300);
         assert_eq!(fullfor["filnavn"], "felt.bin", "ekstra felt overstyrer ikke cratens egne");
+        assert_eq!((presign["konto"].as_str(), presign["mappeId"].as_str()), (Some("recKonto000000001"), Some("m1")), "start_felt går bare med i starten");
+        assert!(fullfor.get("konto").is_none() && presign.get("rawmotion").is_none());
     });
 }
 
