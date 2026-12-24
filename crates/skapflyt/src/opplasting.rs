@@ -99,7 +99,7 @@ pub struct Fil {
     pub utgavenotat: Option<String>,
     /// Ekstra felt til fullfør (rawmotion, bredde, hoyde …). Overstyrer aldri feltene craten selv setter.
     pub felt: serde_json::Map<String, serde_json::Value>,
-    /// Ekstra felt til presign og multipart-start (mobilappens `konto`). Overstyrer aldri feltene craten selv setter.
+    /// Ekstra felt til presign og multipart-start (mobilappens `konto` og `fyllOriginal`). Overstyrer aldri feltene craten selv setter.
     pub start_felt: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -142,6 +142,10 @@ pub struct Opplastet {
     pub xxh64: Option<String>,
     /// Ny utgave: roten i stakken, slik serveren svarte.
     pub versjon_av: Option<String>,
+    /// Lett kopi først (`felt.hjemme`, 24/12): hvor ORIGINALEN er etter dette svaret. «hjemme» = den mangler fortsatt (fyll den med
+    /// `fyllOriginal`), «oppe» = den er i skapet, «kopi» = kopien ble en vanlig fil (send originalen som ny utgave). None = ikke en
+    /// lett kopi, eller en portal som ikke kjenner den.
+    pub original: Option<String>,
 }
 
 /// En påbegynt opplasting fra tilstandsfilene — det appen kan tilby å fortsette etter en omstart (F9).
@@ -196,6 +200,8 @@ pub struct Resume {
     #[serde(default)] pub satt_sammen: bool,
     /// Sjekksummen regnet i kjøringen som satte sammen fila (tom = ukjent).
     #[serde(default)] pub xxh64: String,
+    /// `fyllOriginal` på en fil som alt er fylt: portalen svarer med id-en i stedet for en adresse. Aldri i tilstandsfila.
+    #[serde(skip)] pub fantes: String,
 }
 
 /// Mappa med tilstandsfilene for gjenopptak (og Transfers synk-minne).
@@ -368,6 +374,12 @@ pub async fn last_opp<K: Melder + Etterarbeid>(app: &K, k: &Klient, fil: &Fil, v
     } else {
         last_opp_enkel(&lop).await?
     };
+    if !r.fantes.is_empty() {
+        log::info!("{}: originalen er alt i skapet — ingenting å sende", fil.navn);
+        let _ = std::fs::remove_file(&lop.tsti);
+        let _ = app.framdrift(Framdrift { id: lop.id.clone(), hentet: bytes, total: bytes, status: "hoppet".into(), feil: None });
+        return Ok(Opplastet { id: r.fantes, allerede: true, original_key: String::new(), xxh64: None, versjon_av: None, original: None });
+    }
     // ⚠ F8: tilbudets adresse lever 7200 s. Ble den gitt for lenge siden (gjenopptak dagen etter, eller 100 GB på
     // 93 Mbit/s ≈ 2,4 t), ville PUT-en feilet, og fila fått plakat, men aldri noen avspillingskopi: med plakaten i fullfør
     // starter ikke serveren Stream heller. Da sendes ingenting til den gamle adressen; kopien lenkes etter fullfør.
@@ -454,6 +466,7 @@ pub async fn forbered_deler<K: Melder>(app: &K, k: &Klient, fil: &Fil, valg: &Va
     }
     if r.upload_id.is_empty() {
         r = multipart_start(&lop).await?;
+        if !r.fantes.is_empty() { return Ok(None); }   // alt fylt: `last_opp` får det samme svaret og er ferdig
         resume_skriv(&lop.tsti, &r);
     }
     let del = if r.del_bytes > 0 { r.del_bytes } else { DEL_BYTES_GAMMEL };
@@ -507,6 +520,12 @@ fn legg_til_start(body: &mut serde_json::Value, fil: &Fil) {
     for (n, v) in &fil.start_felt { if body.get(n).is_none() { body[n] = v.clone(); } }
 }
 
+/// Svaret på en start når originalen alt er i skapet (`fyllOriginal`, et tidligere forsøk kom fram): id-en, og ingenting å sende.
+fn alt_fylt(d: &serde_json::Value) -> Option<String> {
+    let fylt = d["ok"].as_bool().unwrap_or(false) && d["fylt"].as_bool().unwrap_or(false);
+    d["id"].as_str().filter(|i| fylt && !i.is_empty()).map(String::from)
+}
+
 /// Starter en fersk multipart og gir resume-tilstanden tilbake.
 /// Egen funksjon fordi den kalles to steder: ved ny opplasting, og når en
 /// gjenopptatt opplasting viser seg å være død på serveren (30/8).
@@ -521,6 +540,7 @@ async fn multipart_start<K: Melder>(lop: &Lop<'_, K>) -> Result<Resume, Feil> {
     let (st, d) = portal_post(lop.k, &body, Some(lop.avbryt)).await?;
     if st == 401 || st == 403 { return Err(Feil::IkkeTilgang("Ikke tilgang — logg inn på nytt".into())); }
     if let Some(kode) = d["versjonAvFeil"].as_str() { return Err(forsjekk_avslag(lop, kode, &d)); }
+    if let Some(id) = alt_fylt(&d) { return Ok(Resume { fantes: id, ..Default::default() }); }
     let (uid, key) = match (d["uploadId"].as_str(), d["originalKey"].as_str()) {
         (Some(u), Some(kk)) => (u.to_string(), kk.to_string()),
         _ => {
@@ -536,7 +556,7 @@ async fn multipart_start<K: Melder>(lop: &Lop<'_, K>) -> Result<Resume, Feil> {
         versjon: TILSTAND_VERSJON, sti: lop.id.clone(), navn: fil.navn.clone(), upload_id: uid, original_key: key,
         mappe_id: fil.mappe_id.clone(), bytes: lop.bytes, sist_endret: lop.mtime, deler: vec![],
         proxy_put, del_bytes: del,
-        proxy_key: d["proxyKey"].as_str().unwrap_or("").to_string(), proxy_tid, satt_sammen: false, xxh64: String::new(),
+        proxy_key: d["proxyKey"].as_str().unwrap_or("").to_string(), proxy_tid, satt_sammen: false, xxh64: String::new(), fantes: String::new(),
     })
 }
 
@@ -630,6 +650,7 @@ async fn last_opp_multipart<K: Melder>(lop: &Lop<'_, K>, inn: Resume) -> Result<
     }
     if r.upload_id.is_empty() {
         r = multipart_start(lop).await?;
+        if !r.fantes.is_empty() { return Ok((r, None)); }
         resume_skriv(&lop.tsti, &r);
     }
     let mut leser = Leser::ny(lop.fil).await?;
@@ -647,6 +668,7 @@ async fn last_opp_multipart<K: Melder>(lop: &Lop<'_, K>, inn: Resume) -> Result<
                 log::warn!("{navn}: portalen kjente ikke opplastingen igjen — begynner på nytt");
                 meld(app, &lop.id, 0, bytes, "kobler");
                 r = multipart_start(lop).await?;
+                if !r.fantes.is_empty() { return Ok((r, None)); }
                 resume_skriv(&lop.tsti, &r);
                 // Ny opplasting = alle deler på nytt, så vi ser hele fila igjen — og en fersk hasher (et nytt
                 // gjennomløp lager sin egen; den gamle kan ha sett deler fra bolkene før).
@@ -923,6 +945,7 @@ async fn last_opp_enkel<K: Melder>(lop: &Lop<'_, K>) -> Result<(Resume, Option<S
     if st == 401 || st == 403 { return Err(Feil::IkkeTilgang("Ikke tilgang — logg inn på nytt (API-nøkler kan ikke laste opp)".into())); }
     if let Some(kode) = d["versjonAvFeil"].as_str() { return Err(forsjekk_avslag(lop, kode, &d)); }
     if d["kvoteSperre"].as_bool().unwrap_or(false) { return Err(Feil::KvoteFull(d["error"].as_str().unwrap_or("Lagringen er full").to_string())); }
+    if let Some(id) = alt_fylt(&d) { return Ok((Resume { fantes: id, ..Default::default() }, None)); }
     let (url, key) = match (d["uploadUrl"].as_str(), d["originalKey"].as_str()) { (Some(u), Some(k)) => (u.to_string(), k.to_string()), _ => return Err(Feil::server(st, d["error"].as_str().unwrap_or("presign feilet"))) };
     let proxy_put = d["proxyPutUrl"].as_str().unwrap_or("").to_string();
     let proxy_key = d["proxyKey"].as_str().unwrap_or("").to_string();
@@ -980,7 +1003,7 @@ async fn last_opp_enkel<K: Melder>(lop: &Lop<'_, K>) -> Result<(Resume, Option<S
     let r = Resume {
         versjon: TILSTAND_VERSJON, sti: lop.id.clone(), navn: navn.to_string(), upload_id: String::new(), original_key: key,
         mappe_id: fil.mappe_id.clone(), bytes, sist_endret: lop.mtime, deler: vec![], proxy_put, del_bytes: 0, proxy_key,
-        proxy_tid, satt_sammen: true, xxh64: xxh.clone().unwrap_or_default(),
+        proxy_tid, satt_sammen: true, xxh64: xxh.clone().unwrap_or_default(), fantes: String::new(),
     };
     resume_skriv(&lop.tsti, &r);
     Ok((r, xxh))
@@ -1066,6 +1089,8 @@ async fn fullfor_opplasting<K: Melder + Etterarbeid>(lop: &Lop<'_, K>, r: &Resum
         original_key: key.to_string(),
         xxh64: xxh,
         versjon_av: d["versjonAv"].as_str().filter(|v| !v.is_empty()).map(String::from),
+        original: d["original"].as_str().filter(|v| !v.is_empty()).map(String::from)
+            .or_else(|| d["hjemme"].as_bool().unwrap_or(false).then(|| "hjemme".to_string())),
     }, status))
 }
 

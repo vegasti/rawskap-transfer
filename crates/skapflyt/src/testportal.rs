@@ -110,6 +110,8 @@ pub struct Lager {
     pub proxy_godtatt: Option<String>,
     /// originalKey → det fullfør lagret om raden (for `proxy-lenk-*`). Rader testen legger inn selv, har ingen.
     pub rad_video: HashMap<String, RadVideo>,
+    /// Lett kopi først (24/12): fil-id → den reserverte nøkkelen originalen skal til. Tom = fylt. Id-er som mangler, er slettet.
+    pub hjemme: HashMap<String, String>,
     /// Avspillingskopiene `proxy-lenk-fullfor` godtok, i rekkefølge (F8).
     pub lenket: Vec<Lenking>,
     /// `proxy-lenk-start` svarer med denne statusen (ruta: 502 når signeringen feiler).
@@ -284,6 +286,24 @@ fn handling(lager: &Mutex<Lager>, adr: &str, b: &serde_json::Value) -> (u16, ser
     // Pending-raden med denne nøkkelen OG denne multiparten (ruta: OriginalKey + UploadId).
     let riktig = l.pending.get(&key).and_then(|p| p.upload_id.as_deref()) == b["uploadId"].as_str() && b["uploadId"].is_string();
     let versjon_av = b["versjonAv"].as_str().unwrap_or("").to_string();
+    // `fyllOriginal` (route.ts): originalen til en rad der bare den lette kopien er oppe. Samme svar som ruta.
+    if let Some(id) = b["fyllOriginal"].as_str() {
+        let Some(reservert) = l.hjemme.get(id).cloned() else { return (404, json!({ "error": "Fila finnes ikke lenger", "borte": true })); };
+        if reservert.is_empty() { return (200, json!({ "ok": true, "id": id, "fylt": true, "allerede": true })); }
+        if b["action"] == "fullfor" {
+            if key != reservert || l.objekt.is_none() { return (409, json!({ "error": "råfila er ikke lastet opp ennå" })); }
+            l.hjemme.insert(id.to_string(), String::new());
+            l.pending.remove(&key);
+            return (200, json!({ "ok": true, "id": id, "fylt": true }));
+        }
+        if b["action"] == "presign" { return (200, json!({ "uploadUrl": format!("{adr}/r2/enkel"), "originalKey": reservert })); }
+        l.startet += 1;
+        let uid = format!("u{}", l.startet);
+        l.del_bytes = b["delBytes"].as_u64().unwrap_or(0);
+        l.deler.clear();
+        l.pending.insert(reservert.clone(), Pending { upload_id: Some(uid.clone()), versjon_av: String::new() });
+        return (200, json!({ "ok": true, "uploadId": uid, "originalKey": reservert, "delBytes": l.del_bytes }));
+    }
     match b["action"].as_str().unwrap_or("") {
         "presign" | "multipart-start" => {
             // Forsjekken: nei FØR bytene går. `midlertidig` slipper gjennom (ruta lagrer målet og dømmer ved fullfør).
@@ -397,6 +417,7 @@ fn fullfor(l: &mut Lager, key: &str, versjon_av: &str, b: &serde_json::Value) ->
     l.rad_video.insert(key.to_string(), RadVideo { mime, varighet: b["varighet"].as_f64().unwrap_or(0.0), plakat });
     l.pending.remove(key);
     let mut svar = json!({ "ok": true, "id": id });
+    if b["hjemme"].is_object() { l.hjemme.insert(id.clone(), format!("originals/reservert-{id}.mp4")); svar["hjemme"] = json!(true); }
     if let Some(r) = rot { svar["versjonAv"] = json!(r); }
     (200, svar)
 }

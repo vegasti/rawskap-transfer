@@ -318,6 +318,41 @@ fn tags_opptaksdato_og_felt_sendes() {
     });
 }
 
+/// Lett kopi først (24/12): kopien går opp som en vanlig fil, originalen fyller den samme raden i deler — og et nytt forsøk på
+/// en fylt original sender ingenting. En fil som er slettet for godt, gir 404 og ingen bytes.
+#[test]
+fn lett_kopi_og_original_i_samme_fil() {
+    med_app(|app| async move {
+        let m = start_mock().await;
+        let (lett, original) = (testdata(1 << 20, 21), testdata(40 << 20, 22));
+        let (pl, po) = (testfil("lett.mp4", &lett), testfil("original.mp4", &original));
+        let (k, v) = (klient(&m), valg("lett"));
+        let mut kopi = OppTil::fra_sti(&pl, "m1");
+        kopi.felt.insert("hjemme".into(), serde_json::json!({ "filnavn": "original.mp4", "mime": "video/mp4", "bytes": original.len(), "xxh64": "" }));
+        let ut = last_opp(&app, &k, &kopi, &v, &stopp("x")).await.unwrap();
+        assert_eq!(ut.original.as_deref(), Some("hjemme"));
+
+        let mut fyll = OppTil::fra_sti(&po, "m1");
+        fyll.start_felt.insert("fyllOriginal".into(), serde_json::json!(ut.id));
+        fyll.felt.insert("fyllOriginal".into(), serde_json::json!(ut.id));
+        let en = last_opp(&app, &k, &fyll, &v, &stopp("x")).await.unwrap();
+        assert_eq!((en.id.as_str(), en.allerede, en.original.is_none()), (ut.id.as_str(), false, true));
+        let sendt = { let l = m.lager.lock().unwrap(); assert!(l.objekt.as_deref() == Some(&original[..]), "originalen er satt sammen byte for byte"); l.forsok.values().sum::<u32>() };
+
+        // Fylt fra før: id-en tilbake, ingen nye bytes — i deler og i ett
+        let to = last_opp(&app, &k, &fyll, &v, &stopp("x")).await.unwrap();
+        assert_eq!((to.id.as_str(), to.allerede), (ut.id.as_str(), true));
+        let i_ett = Valg { del_grense: u64::MAX, ..v.clone() };
+        assert!(last_opp(&app, &k, &fyll, &i_ett, &stopp("x")).await.unwrap().allerede);
+        assert_eq!(m.lager.lock().unwrap().forsok.values().sum::<u32>(), sendt, "ingenting sendt på nytt");
+
+        // Slettet for godt: appen får 404 før noe er sendt
+        m.lager.lock().unwrap().hjemme.clear();
+        let e = last_opp(&app, &k, &fyll, &v, &stopp("x")).await.unwrap_err();
+        assert!(matches!(e, Feil::Server { status: 404, .. }), "{e:?}");
+    });
+}
+
 /// Gjenopptak spør lageret, ikke bare resume-fila. Lokal bokføring er tom, men lageret har del 1
 /// (hel) og del 2 (halv). Del 1 skal IKKE sendes igjen; del 2 skal det.
 #[test]
