@@ -75,6 +75,17 @@ pub fn parse_dim(stderr: &str) -> (u32, u32) {
     (0, 0)
 }
 
+/// Målene slik filmen VISES. En telefon lagrer et stående opptak liggende (3840 × 2160) med en rotasjon ved siden av, og
+/// kortet og spilleren i Rawbyte former rammen etter det vi melder (29/12: stående klipp sto lite i en liggende ramme).
+/// ffmpeg skriver «Display Matrix: rotation of -90.00 degrees» (eldre: «displaymatrix: …») rett under videosporet.
+pub fn vist_maal(stderr: &str) -> (u32, u32) {
+    let (w, h) = parse_dim(stderr);
+    let snudd = stderr.lines().skip_while(|l| !l.contains("Video:")).filter_map(|l| {
+        l.to_lowercase().split_once("rotation of ").and_then(|(_, r)| r.split_whitespace().next().and_then(|g| g.parse::<f64>().ok()))
+    }).next().is_some_and(|g| (g.abs().round() as i64) % 180 == 90);
+    if snudd { (h, w) } else { (w, h) }
+}
+
 /// Fikk ffmpeg i det hele tatt åpnet videostrømmen?
 ///
 /// ⚠ 31/8: på DJIs ProRes RAW gir mov-demukseren bare 2 pakker — men den LESER
@@ -151,7 +162,7 @@ pub async fn video_info<K: Ffmpeg>(app: &K, sti: &str) -> VideoInfo {
     let mut v = VideoInfo { bredde: 0, hoyde: 0, varighet: 0.0, poster: None, sprite: None, frames: 0 };
     let (_, err) = match app.ffmpeg(&["-hide_banner".into(), "-i".into(), sti.into()]).await { Ok(x) => x, Err(_) => return v };
     v.varighet = parse_varighet(&err);
-    let (w, h) = parse_dim(&err); v.bredde = w; v.hoyde = h;
+    let (w, h) = vist_maal(&err); v.bredde = w; v.hoyde = h;
     // Målene og varigheten er gode (de kommer fra containeren) — men å be om
     // bilder ut av en strøm ffmpeg ikke fikk åpnet koster en full gjennomlesing
     // per forsøk og gir ingenting.
@@ -349,6 +360,19 @@ mod tester {
         assert!(!kan_remuxes(&e.replace("1920x1080", "3840x2160")), "4K kodes om");
         assert!(!kan_remuxes(&e.replace("h264", "prores")));
         assert!(probe_ubrukelig("Could not find codec parameters for stream 0"));
+    }
+
+    #[test]
+    fn maalene_er_slik_filmen_vises() {
+        let e = |r: &str| format!("  Stream #0:0[0x1](eng): Video: hevc (Main) (hvc1 / 0x31637668), yuv420p, 3840x2160, 60 fps\n    Side data:\n      {r}\n  Stream #0:1: Audio: aac");
+        for r in ["Display Matrix: rotation of -90.00 degrees", "displaymatrix: rotation of 90.00 degrees", "Display Matrix: rotation of 270.00 degrees"] {
+            assert_eq!(vist_maal(&e(r)), (2160, 3840), "{r}");
+        }
+        for r in ["Display Matrix: rotation of 180.00 degrees", "Display Matrix: rotation of -0.00 degrees", "noe annet"] {
+            assert_eq!(vist_maal(&e(r)), (3840, 2160), "{r}");
+        }
+        assert_eq!(parse_dim(&e("Display Matrix: rotation of -90.00 degrees")), (3840, 2160), "filas egne mål avgjør fortsatt om den må kodes om");
+        assert_eq!(vist_maal(""), (0, 0));
     }
 
     #[test]
